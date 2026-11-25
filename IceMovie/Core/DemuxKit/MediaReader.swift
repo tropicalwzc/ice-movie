@@ -371,6 +371,10 @@ public final class MediaReader: @unchecked Sendable {
         bridge?.setPlayhead(byteOffset: byteOffset)
     }
 
+    public func handleMemoryPressure() {
+        bridge?.handleMemoryPressure()
+    }
+
     public var ringResetCount: Int { bridge?.ringResetCount ?? 0 }
     public var seekCacheHits: Int { bridge?.seekCacheHits ?? 0 }
     public var seekCacheMisses: Int { bridge?.seekCacheMisses ?? 0 }
@@ -869,6 +873,7 @@ public final class MediaReader: @unchecked Sendable {
             return false
         }
         avformat_flush(format)
+        bridge?.completeUserSeek()
         pendingSeek = (seconds, startedAt)
         Log.info(.demux, "seek 请求 目标=\(Self.fmt(seconds))s 耗时=\(Int(elapsed))ms")
         return true

@@ -5,10 +5,11 @@ import IceCore
 import SMBSession
 import XCTest
 
-private final class RecordingByteSource: ByteSource, ReadStatsProviding, @unchecked Sendable {
+private final class RecordingByteSource: ByteSource, ReadStatsProviding, SeekAwareByteSource, @unchecked Sendable {
     let length: Int64?
     private(set) var requests: [Int] = []
     private(set) var bytes: Int64 = 0
+    private(set) var seekOffsets: [Int64] = []
 
     init(length: Int64) {
         self.length = length
@@ -24,6 +25,10 @@ private final class RecordingByteSource: ByteSource, ReadStatsProviding, @unchec
     }
 
     func close() async {}
+
+    func seekWillChange(to offset: Int64) {
+        seekOffsets.append(offset)
+    }
 
     var readStats: ByteSourceReadStats {
         ByteSourceReadStats(readCount: requests.count, bytesRead: bytes)
@@ -82,6 +87,19 @@ final class StartupReadTests: XCTestCase {
             256 << 10,
             "seek 后应回退到小窗口"
         )
+    }
+
+    func testAVIOInternalSeeksAreCollapsedIntoOneUserSeekNotification() throws {
+        let source = RecordingByteSource(length: 128 << 20)
+        let bridge = try AVIOBridge(source: source)
+        let context = try XCTUnwrap(bridge.context)
+
+        _ = avio_seek(context, 8 << 20, SEEK_SET)
+        _ = avio_seek(context, 16 << 20, SEEK_SET)
+        XCTAssertTrue(source.seekOffsets.isEmpty, "FFmpeg 内部字节跳转不应重置预读环")
+
+        bridge.completeUserSeek()
+        XCTAssertEqual(source.seekOffsets, [16 << 20])
     }
 
     func testFastProbeSkipsMKVFontAttachments() throws {

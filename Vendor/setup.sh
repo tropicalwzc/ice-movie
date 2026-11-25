@@ -71,9 +71,9 @@ ensure_repo() {
       return 0
     fi
     # 允许工作区停留在“基础版本 + 已应用 patch”对应的本地提交上。
-    if [ -n "$patched_commit" ] && [ "$head" = "$patched_commit" ] \
-      && [ -n "$patch_dir" ] && patches_applied "$dest" "$patch_dir"; then
-      echo "==== ${name}：源码已就绪（patches 已应用） ===="
+    if [ -n "$patched_commit" ] && [ "$head" = "$patched_commit" ] && [ -n "$patch_dir" ]; then
+      # 旧本地补丁提交也继续走 apply_patches，便于新增 patch 增量应用。
+      echo "==== ${name}：固定补丁提交已就绪，检查增量 patches ===="
       return 0
     fi
     echo "错误：$name 已存在但不是固定版本。" >&2

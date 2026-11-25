@@ -71,6 +71,17 @@ final class AVIOBridge {
         (source as? SeekCacheProviding)?.setPlayhead(byteOffset: byteOffset)
     }
 
+    /// 一次用户时间轴 seek 完成后只通知缓存层一次。FFmpeg 在一次定位中可能
+    /// 多次调用 AVIO seek 读取索引，不能把这些内部跳转都当成独立用户 seek。
+    func completeUserSeek() {
+        guard let seekable = source as? any SeekAwareByteSource else { return }
+        seekable.seekWillChange(to: position)
+    }
+
+    func handleMemoryPressure() {
+        (source as? MemoryPressureHandling)?.handleMemoryPressure()
+    }
+
     var ringResetCount: Int {
         (source as? SeekCacheProviding)?.ringResetCount ?? 0
     }
@@ -193,13 +204,11 @@ final class AVIOBridge {
             position = previous
             return -1
         }
-        // 显式通知缓存层：seek 后旧窗口作废，立刻从新位置预读。
+        // AVIO seek 也可能只是 demuxer 读取索引。这里只让旧窗口作废；
+        // 用户时间轴 seek 由 MediaReader 在完整定位结束后统一通知缓存层。
         if position != previous {
             currentWindowSize = startWindowSize
             sequentialFills = 0
-            if position >= 0, let seekable = source as? any SeekAwareByteSource {
-                seekable.seekWillChange(to: position)
-            }
         }
         return position
     }

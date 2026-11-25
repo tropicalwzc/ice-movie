@@ -1,0 +1,29 @@
+diff --git a/AMSMB2/Context.swift b/AMSMB2/Context.swift
+index 86cee72..f19a28d 100644
+--- a/AMSMB2/Context.swift
++++ b/AMSMB2/Context.swift
+@@ -370,7 +370,24 @@ extension SMB2Client {
+         }
+     }
+ 
++    /// 等待失败后 PDU 仍引用栈上的回调和读取缓冲区。销毁脏 context 以先关闭
++    /// socket 再取消 PDU，避免迟到响应写入已经释放的栈帧；上层随后走重连。
+     private func wait_for_reply(_ cb: inout CBData) throws {
++        do {
++            try poll_for_reply(&cb)
++        } catch {
++            abandonConnection()
++            throw error
++        }
++    }
++
++    private func abandonConnection() {
++        guard let context else { return }
++        self.context = nil
++        smb2_destroy_context(context)
++    }
++
++    private func poll_for_reply(_ cb: inout CBData) throws {
+         let startDate = Date()
+         while !cb.isFinished {
+             var pfd = pollfd()

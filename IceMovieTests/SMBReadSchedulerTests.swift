@@ -46,23 +46,72 @@ final class SMBReadSchedulerTests: XCTestCase {
         XCTAssertEqual(order.values, ["playback", "enumeration", "thumbnail"])
     }
 
-    func testTimeoutReturnsErrorWithoutWaitingForSlowOperation() async {
-        let scheduler = SMBReadScheduler(label: "test-timeout")
-        let began = Date()
+    func testRunningTimeoutWaitsForOperationBeforeStartingNextRead() async {
+        let scheduler = SMBReadScheduler(label: "test-running-timeout")
+        let gate = DispatchSemaphore(value: 0)
+        let started = expectation(description: "第一个读取已开始")
+        let order = OrderBox()
 
-        do {
-            _ = try await scheduler.submit(priority: .playback, timeout: 0.1) {
-                Thread.sleep(forTimeInterval: 0.4)
+        let first = Task {
+            try await scheduler.submit(priority: .playback, timeout: 0.05) {
+                order.append("first-start")
+                started.fulfill()
+                gate.wait()
+                order.append("first-end")
                 return Data([1])
             }
-            XCTFail("应当超时")
+        }
+        await fulfillment(of: [started], timeout: 1)
+        try? await Task.sleep(for: .milliseconds(120))
+
+        let second = Task {
+            try await scheduler.submit(priority: .playback) {
+                order.append("second")
+                return Data([2])
+            }
+        }
+        try? await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(order.values, ["first-start"], "旧 pread 未退出前不能启动下一次读取")
+
+        gate.signal()
+        do {
+            _ = try await first.value
+            XCTFail("运行中的读取结束后应交付超时")
         } catch let error as SMBReadError {
-            XCTAssertEqual(error, .timeout(0.1))
+            XCTAssertEqual(error, .timeout(0.05))
         } catch {
             XCTFail("错误类型不对：\(error)")
         }
+        _ = try? await second.value
+        XCTAssertEqual(order.values, ["first-start", "first-end", "second"])
+    }
 
-        XCTAssertLessThan(Date().timeIntervalSince(began), 0.35)
+    func testPendingTimeoutStillReturnsWithoutReleasingWorker() async {
+        let scheduler = SMBReadScheduler(label: "test-pending-timeout")
+        let gate = DispatchSemaphore(value: 0)
+        let started = expectation(description: "阻塞读取已开始")
+        let blocker = Task {
+            _ = try? await scheduler.submit(priority: .playback) {
+                started.fulfill()
+                gate.wait()
+                return Data()
+            }
+        }
+        await fulfillment(of: [started], timeout: 1)
+
+        let began = Date()
+        do {
+            _ = try await scheduler.submit(priority: .playback, timeout: 0.05) { Data([2]) }
+            XCTFail("排队读取应超时")
+        } catch let error as SMBReadError {
+            XCTAssertEqual(error, .timeout(0.05))
+        } catch {
+            XCTFail("错误类型不对：\(error)")
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(began), 0.5)
+
+        gate.signal()
+        _ = await blocker.value
     }
 
     func testCancelAllTerminatesPendingRequests() async {

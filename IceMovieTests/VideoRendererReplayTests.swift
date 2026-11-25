@@ -1,3 +1,5 @@
+import CFFmpeg
+import Foundation
 import XCTest
 @testable import RenderKit
 
@@ -46,5 +48,62 @@ final class VideoRendererReplayTests: XCTestCase {
         XCTAssertFalse(
             VideoRenderer.isReplayable(firstIsKeyframe: true, sequences: [10, 11, 10])
         )
+    }
+
+    func testOldPlaybackGenerationIsRejectedEvenForKeyframe() {
+        XCTAssertFalse(
+            VideoRenderer.shouldAcceptPlaybackSample(sampleGeneration: 7, currentGeneration: 8)
+        )
+        XCTAssertTrue(
+            VideoRenderer.shouldAcceptPlaybackSample(sampleGeneration: 8, currentGeneration: 8)
+        )
+    }
+
+    func testPacketOverflowDropsOldestNonKeyframeAndAcceptsNextKeyframe() async {
+        let gate = DispatchSemaphore(value: 0)
+        let started = expectation(description: "首个视频包进入 handler")
+        let overflow = LockedCounter()
+        let pipeline = VideoPacketPipeline(maxPackets: 1, maxBytes: 1024) { _, _ in
+            started.fulfill()
+            gate.wait()
+        }
+        pipeline.onOverflow = { _ in overflow.increment() }
+
+        enqueuePacket(to: pipeline, pts: 0, keyframe: true)
+        await fulfillment(of: [started], timeout: 1)
+        enqueuePacket(to: pipeline, pts: 1, keyframe: false)
+        enqueuePacket(to: pipeline, pts: 2, keyframe: false)
+        enqueuePacket(to: pipeline, pts: 3, keyframe: true)
+
+        let metrics = pipeline.metrics
+        XCTAssertEqual(overflow.value, 1)
+        XCTAssertEqual(metrics.dropped, 2, "应淘汰最老非关键帧，并丢弃溢出后的非关键帧")
+        XCTAssertEqual(metrics.queueDepth, 1, "下一个关键帧应能直接恢复队列")
+        XCTAssertEqual(pipeline.currentGeneration, 1)
+
+        pipeline.stop()
+        gate.signal()
+    }
+
+    private func enqueuePacket(
+        to pipeline: VideoPacketPipeline,
+        pts: Int64,
+        keyframe: Bool
+    ) {
+        let packet = av_packet_alloc()!
+        packet.pointee.pts = pts
+        packet.pointee.flags = keyframe ? AV_PKT_FLAG_KEY : 0
+        pipeline.enqueue(packet)
+    }
+}
+
+private final class LockedCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage = 0
+
+    var value: Int { lock.withLock { storage } }
+
+    func increment() {
+        lock.withLock { storage += 1 }
     }
 }

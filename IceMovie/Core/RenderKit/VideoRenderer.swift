@@ -36,6 +36,8 @@ public final class VideoRenderer: @unchecked Sendable {
         /// 入队序号：帧每次进入 enqueue 就 +1（含被丢弃的帧）。
         /// 回放前逐帧校验它连续，才能确认快照里没有缺帧。
         let sequence: UInt64
+        let playbackGeneration: Int
+        let bytes: Int
     }
 
     private weak var layer: AVSampleBufferDisplayLayer?
@@ -48,8 +50,10 @@ public final class VideoRenderer: @unchecked Sendable {
     /// 只允许保存「从关键帧开始的一段连续帧」：中间缺一帧，回放就会因
     /// 参考帧缺失解码失败。因此窗口满了不能抽帧缩容，只能整段作废。
     private var recent: [SampleBox] = []
-    /// 缓存段的上限帧数。超过后整段丢弃，等下一个关键帧重建。
+    private var recentBytes = 0
+    /// 缓存段同时受帧数和压缩字节数限制，避免高码率 120 帧占用数百 MB。
     private let recentLimit = 120
+    private let recentByteLimit = 32 * 1024 * 1024
     /// 缓存是否在等关键帧重新开始。与 `needsKeyframe` 不同：它只影响
     /// “要不要往 recent 里放”，不会拦下已绑定显示层的正常送帧。
     private var recentAwaitingKeyframe = true
@@ -65,6 +69,8 @@ public final class VideoRenderer: @unchecked Sendable {
     /// 尚未 consume 的帧已由 bind() 从 recent 回放，代次不匹配的旧分发
     /// 直接丢弃，保证每帧只通过一种路径（回放或 consume）进入显示层。
     private var bindingGeneration = 0
+    /// 用户 seek/视频队列失效的代次；旧样本即使晚到主队列也不能进入新画面。
+    private var playbackGeneration = 0
     /// 新层绑定或解码故障时，请播放引擎从当前位置重新解出一段关键帧。
     public var onNeedsRefresh: ((Double) -> Void)?
     private var stats = Metrics()
@@ -100,7 +106,7 @@ public final class VideoRenderer: @unchecked Sendable {
         needsRecovery = false
         pendingRecoveryReason = nil
         let pending = recent
-        recent.removeAll()
+        clearRecentLocked()
         // 快照被取走后缓存从零开始：新段必须有新的关键帧做起点，
         // 否则会存下一段"开头不是关键帧"的帧，永远无法回放。
         recentAwaitingKeyframe = true
@@ -247,7 +253,7 @@ public final class VideoRenderer: @unchecked Sendable {
         layer.controlTimebase = rebuilt
         lock.withLock {
             needsKeyframe = true
-            recent.removeAll()
+            clearRecentLocked()
             // 缓存段被清空后必须重新以关键帧开头，否则会存下一段
             // 无法回放的半截序列。
             recentAwaitingKeyframe = true
@@ -315,18 +321,41 @@ public final class VideoRenderer: @unchecked Sendable {
         }
     }
 
-    /// 视频包队列丢包后调用：压缩帧依赖链已断，必须从下一个关键帧重新开始。
-    @MainActor
-    public func invalidateForPacketDrop() {
+    /// 视频包队列丢包后调用：从自然到达的下一个关键帧恢复，不能再制造一次 seek。
+    /// 代次与准入状态同步更新，避免主队列 flush 之前误收新代次关键帧。
+    public func invalidateForPacketDrop(generation: Int) {
         lock.withLock {
+            playbackGeneration = generation
+            refreshGeneration += 1
             needsKeyframe = true
-            recent.removeAll()
+            clearRecentLocked()
             recentAwaitingKeyframe = true
             stats.flushes += 1
         }
-        guard let layer else { return }
-        layer.sampleBufferRenderer.flush()
-        refreshOrRetry(reason: "视频包队列丢包")
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.refreshRetryTask?.cancel()
+                self.layer?.sampleBufferRenderer.flush()
+            }
+        }
+    }
+
+    /// 内存警告只清理用于界面重建的回放副本，不打断显示层正常解码。
+    public func handleMemoryPressure() {
+        lock.withLock {
+            clearRecentLocked()
+            recentAwaitingKeyframe = true
+        }
+    }
+
+    static func shouldAcceptPlaybackSample(sampleGeneration: Int, currentGeneration: Int) -> Bool {
+        sampleGeneration == currentGeneration
+    }
+
+    private func clearRecentLocked() {
+        recent.removeAll()
+        recentBytes = 0
     }
 
     private func makeTimebase() -> CMTimebase? {
@@ -347,11 +376,16 @@ public final class VideoRenderer: @unchecked Sendable {
 
     // MARK: - 排入
 
-    public func enqueue(_ sample: CMSampleBuffer, isKeyframe: Bool = false) {
+    public func enqueue(_ sample: CMSampleBuffer, isKeyframe: Bool = false, generation: Int) {
         let presentation = CMSampleBufferGetPresentationTimeStamp(sample)
+        let sampleBytes = CMSampleBufferGetTotalSampleSize(sample)
         var dispatchGeneration = 0
         var sampleBox: SampleBox?
         let unbound: Bool = lock.withLock {
+            guard Self.shouldAcceptPlaybackSample(
+                sampleGeneration: generation,
+                currentGeneration: playbackGeneration
+            ) else { return true }
             if needsKeyframe, !isKeyframe {
                 return true
             }
@@ -360,25 +394,28 @@ public final class VideoRenderer: @unchecked Sendable {
                 buffer: sample,
                 presentationTime: presentation.isValid ? presentation.seconds : 0,
                 isKeyframe: isKeyframe,
-                sequence: enqueueSequence
+                sequence: enqueueSequence,
+                playbackGeneration: generation,
+                bytes: sampleBytes
             )
             sampleBox = box
             if isKeyframe {
                 needsKeyframe = false
                 // 新的关键帧是唯一可接受的缓存起点。
-                recent.removeAll()
+                clearRecentLocked()
                 recentAwaitingKeyframe = false
             }
             if !recentAwaitingKeyframe {
                 // 只缓存「从关键帧开始的连续段」：上面的 gate 已把等待期内的
                 // 非关键帧挡在外面，因此这里 append 的帧不会在段中留缺口。
                 recent.append(box)
-                if recent.count > recentLimit {
+                recentBytes += box.bytes
+                if recent.count > recentLimit || recentBytes > recentByteLimit {
                     // 连续段已超出窗口。不能删中间帧缩容——删掉关键帧后的
                     // 第 1 帧会让段内出现越来越大的缺口，回放到显示层必然
                     // 因参考帧缺失解码失败。整段作废，等下一个关键帧重建；
                     // 期间旋转/重建由 bind 的连续性校验改走 refreshOrRetry。
-                    recent.removeAll()
+                    clearRecentLocked()
                     recentAwaitingKeyframe = true
                     stats.recentRestarts += 1
                 }
@@ -402,7 +439,11 @@ public final class VideoRenderer: @unchecked Sendable {
         // 绑定重建后，本次分发对应的帧已由 bind() 从 recent 回放；
         // 代次不匹配说明是绑定前的旧分发，直接丢弃，避免同一帧
         // 第二次进入新显示层。
-        guard generation == bindingGeneration else {
+        guard generation == bindingGeneration,
+              Self.shouldAcceptPlaybackSample(
+                sampleGeneration: box.playbackGeneration,
+                currentGeneration: playbackGeneration
+              ) else {
             lock.unlock()
             return
         }
@@ -563,11 +604,12 @@ public final class VideoRenderer: @unchecked Sendable {
     }
 
     /// 跳转：清空显示层里尚未播放的样本，并把时间基移到新位置。
-    public func reset(to seconds: Double) {
+    public func reset(to seconds: Double, generation: Int) {
         lock.lock()
+        playbackGeneration = generation
         // 用户 seek 后旧刷新重试必须作废，否则冷却结束会对新位置再发一次 seek。
         refreshGeneration += 1
-        recent.removeAll()
+        clearRecentLocked()
         recentAwaitingKeyframe = true
         needsKeyframe = true
         stats.lastEnqueuedTime = 0
@@ -619,6 +661,7 @@ final class VideoPacketPipeline: @unchecked Sendable {
         let packet: UnsafeMutablePointer<AVPacket>
         let generation: Int
         let bytes: Int
+        let isKeyframe: Bool
     }
 
     private let condition = NSCondition()
@@ -634,7 +677,7 @@ final class VideoPacketPipeline: @unchecked Sendable {
     private var stats = Metrics()
     private var waitingForKeyframe = false
     /// 队列溢出导致丢包时通知播放层刷新解码器；由引擎设置。
-    var onOverflow: (() -> Void)?
+    var onOverflow: ((Int) -> Void)?
 
     init(
         maxPackets: Int = 96,
@@ -706,23 +749,32 @@ final class VideoPacketPipeline: @unchecked Sendable {
 
         if size > maxBytes {
             stats.dropped += 1
+            generation += 1
             waitingForKeyframe = true
             condition.unlock()
             freePacket(owned)
-            onOverflow?()
+            onOverflow?(generation)
             return false
         }
 
-        if queue.count >= maxPackets || bytes + size > maxBytes {
-            // 丢一个包会破坏压缩帧参考链；整段队列作废，等待下一个关键帧重启。
-            victims = queue
-            queue.removeAll()
-            bytes = 0
-            stats.dropped += victims.count
-            stats.queueDepth = 0
-            stats.queueBytes = 0
+        while queue.count >= maxPackets || bytes + size > maxBytes {
+            // 按规范优先淘汰最老非关键帧；全是关键帧时淘汰最老包。
+            // generation 让剩余旧包失效，由 worker 自行释放，播放泵无需停顿。
+            let index = queue.firstIndex(where: { !$0.isKeyframe }) ?? 0
+            let victim = queue.remove(at: index)
+            bytes -= victim.bytes
+            victims.append(victim)
+            stats.dropped += 1
             waitingForKeyframe = true
             notifyOverflow = true
+            if queue.isEmpty { break }
+        }
+        if notifyOverflow {
+            generation += 1
+            stats.queueDepth = queue.count
+            stats.queueBytes = bytes
+            // 先同步更新 renderer 代次，再让 worker 看到恢复用关键帧。
+            onOverflow?(generation)
         }
 
         if waitingForKeyframe {
@@ -731,13 +783,12 @@ final class VideoPacketPipeline: @unchecked Sendable {
                 condition.unlock()
                 freePacket(owned)
                 for item in victims { freePacket(item.packet) }
-                if notifyOverflow { onOverflow?() }
                 return false
             }
             waitingForKeyframe = false
         }
 
-        queue.append(Item(packet: owned, generation: generation, bytes: size))
+        queue.append(Item(packet: owned, generation: generation, bytes: size, isKeyframe: isKeyframe))
         bytes += size
         stats.enqueued += 1
         stats.queueDepth = queue.count
@@ -747,7 +798,6 @@ final class VideoPacketPipeline: @unchecked Sendable {
         condition.unlock()
 
         for item in victims { freePacket(item.packet) }
-        if notifyOverflow { onOverflow?() }
         return true
     }
 

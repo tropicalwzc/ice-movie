@@ -23,7 +23,7 @@ struct SMBHandleProvider: @unchecked Sendable {
 /// - 句柄失效时重开一次并重试同一偏移。
 final class SMBFileByteSource: ByteSource, BufferMetricsProviding, NetworkSpeedProviding,
     BufferRetentionProviding, SeekAwareByteSource, SeekCacheProviding, BufferSupplyProviding,
-    PrefetchCancelling, PrefetchControlling, ReadCancelling, ReadStatsProviding,
+    PrefetchCancelling, PrefetchControlling, ReadCancelling, ReadStatsProviding, MemoryPressureHandling,
     @unchecked Sendable {
     private let scheduler: SMBReadScheduler
     private let priority: SMBReadPriority
@@ -57,6 +57,8 @@ final class SMBFileByteSource: ByteSource, BufferMetricsProviding, NetworkSpeedP
     private var reachedEOF = false
     /// 起播前关闭后台预读，避免容器探测/首帧阶段先填 512MB。
     private var prefetchEnabled = false
+    /// 收到内存警告后，本会话改用 64MB 前向窗口，避免压力解除前再次填满大环。
+    private var memoryPressureLimited = false
     /// 音频/视频供给低于安全水位时暂停预读，避免预读和播放读抢 SMB 带宽。
     private var supplyLow = false
     private var speedSamples: [(time: Double, bytes: Int)] = []
@@ -127,6 +129,28 @@ final class SMBFileByteSource: ByteSource, BufferMetricsProviding, NetworkSpeedP
         }
         task?.cancel()
         diag("prefetch cancel")
+    }
+
+    /// 内存警告时立即释放大环和辅助小读缓存，并把后续窗口降到 64MB。
+    /// 保留预读开关，下一块播放数据到达后按降级预算恢复供给。
+    func handleMemoryPressure() {
+        let state = lock.withLock { () -> (task: Task<Void, Never>?, enabled: Bool, end: Int64) in
+            memoryPressureLimited = true
+            prefetchGeneration += 1
+            let task = prefetchTask
+            prefetchTask = nil
+            prefetchActive = false
+            smallRanges.removeAll()
+            pinnedHeaderRanges.removeAll()
+            ring.reset()
+            updateRetentionLocked()
+            return (task, prefetchEnabled, max(readHead, playhead))
+        }
+        state.task?.cancel()
+        if state.enabled, state.end >= 0 {
+            schedulePrefetch(after: state.end)
+        }
+        diag("memory pressure cache reset")
     }
 
     /// 取消准备中的容器读取。关闭句柄会让在途 pread 与排队读取尽快失败，
@@ -235,6 +259,9 @@ final class SMBFileByteSource: ByteSource, BufferMetricsProviding, NetworkSpeedP
         // 容器头区间优先命中固定缓存，任何大小的读都可以复用。
         if let cached = pinnedHeaderRead(at: offset, count: count) {
             Log.debug(.smb, "容器头命中 偏移=\(offset) 长度=\(cached.count)")
+            if priority == .playback, !cached.isEmpty {
+                schedulePrefetch(after: offset + Int64(cached.count))
+            }
             return cached
         }
 
@@ -252,10 +279,18 @@ final class SMBFileByteSource: ByteSource, BufferMetricsProviding, NetworkSpeedP
         if count < chunkSize {
             if let cached = smallRangeRead(at: offset, count: count) {
                 Log.debug(.smb, "小读命中 偏移=\(offset) 长度=\(cached.count)")
+                if priority == .playback, !cached.isEmpty {
+                    schedulePrefetch(after: offset + Int64(cached.count))
+                }
                 return cached
             }
             let data = try await fetchExact(at: offset, count: count)
             storeSmallRange(data, at: offset)
+            if priority == .playback, !data.isEmpty {
+                // seek 后的 AVIO 窗口从 64KB 增长，第一块小读就要恢复预读，
+                // 不能等窗口扩到 1MB 才开始补前向数据。
+                schedulePrefetch(after: offset + Int64(data.count))
+            }
             return data
         }
 
@@ -540,7 +575,6 @@ final class SMBFileByteSource: ByteSource, BufferMetricsProviding, NetworkSpeedP
         guard priority == .playback else { return }
         let target = max(0, min(offset, lengthValue ?? offset))
         var old: Task<Void, Never>?
-        var generation = 0
         var shouldSchedulePrefetch = false
 
         lock.lock()
@@ -559,11 +593,8 @@ final class SMBFileByteSource: ByteSource, BufferMetricsProviding, NetworkSpeedP
             : .miss
 
         if kind == .cacheHit, seekCacheEnabled {
-            generation = prefetchGeneration + 1
-            prefetchGeneration = generation
-            old = prefetchTask
-            prefetchTask = nil
-            prefetchActive = false
+            // 命中时保留当前预读任务和在途块；取消后再重启会丢弃尚未写环的
+            // 网络结果，并从相同偏移重复下载，直接违反 seek 缓存复用约定。
             playhead = target
             let anchors = SMBSeekClassifier.readAnchors(
                 target: target,
@@ -573,7 +604,8 @@ final class SMBFileByteSource: ByteSource, BufferMetricsProviding, NetworkSpeedP
             readHead = anchors.readHead
             prefetchHead = anchors.prefetchHead
             windowStart = max(0, target - backBudgetLocked())
-            let keepTo = max(target, cachedEnd) + forwardBudgetLocked()
+            // 保留旧前向窗口与命中窗口的并集，不能因回退读头把仍在途的未来数据清掉。
+            let keepTo = max(windowEnd, cachedEnd) + forwardBudgetLocked()
             ring.trim(
                 keepFrom: windowStart,
                 keepTo: keepTo,
@@ -582,11 +614,9 @@ final class SMBFileByteSource: ByteSource, BufferMetricsProviding, NetworkSpeedP
             lastSeekHit = true
             seekHitTotal += 1
             updateRetentionLocked()
-            shouldSchedulePrefetch = prefetchEnabled
+            shouldSchedulePrefetch = prefetchEnabled && !prefetchActive
             lock.unlock()
-            old?.cancel()
-            // 旧任务可能仍从原前向读头下载；代次已推进，晚返回也不能写回。
-            // 预读关闭时只登记锚点，起播后 setPrefetchEnabled 会从目标补缺口。
+            // 没有活动任务时才补缺口；活动任务继续写原前向窗口，不再重复裁剪。
             if shouldSchedulePrefetch {
                 schedulePrefetch(after: target)
             }
@@ -597,8 +627,7 @@ final class SMBFileByteSource: ByteSource, BufferMetricsProviding, NetworkSpeedP
             return
         }
 
-        generation = prefetchGeneration + 1
-        prefetchGeneration = generation
+        prefetchGeneration += 1
         old = prefetchTask
         prefetchTask = nil
         prefetchActive = false
@@ -741,12 +770,14 @@ final class SMBFileByteSource: ByteSource, BufferMetricsProviding, NetworkSpeedP
     }
 
     private func backBudgetLocked() -> Int64 {
-        retainBackBytes > 0 ? retainBackBytes : Int64(chunkSize) * 8
+        let normal = retainBackBytes > 0 ? retainBackBytes : Int64(chunkSize) * 8
+        return memoryPressureLimited ? min(normal, Int64(chunkSize) * 8) : normal
     }
 
     private func forwardBudgetLocked() -> Int64 {
         let capacityBytes = Int64(ring.capacity) * Int64(chunkSize)
-        return max(Int64(chunkSize) * 8, capacityBytes - backBudgetLocked())
+        let normal = max(Int64(chunkSize) * 8, capacityBytes - backBudgetLocked())
+        return memoryPressureLimited ? min(normal, 64 << 20) : normal
     }
 
     private func updateRetentionLocked() {

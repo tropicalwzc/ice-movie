@@ -103,6 +103,8 @@ public actor SMBClient {
     private var connectGeneration = 0
     private var state: SMBSessionState = .idle
     private let readScheduler = SMBReadScheduler(label: "smb-read")
+    /// 必须低于播放调度器的 30 秒期限，让不可取消的同步 pread 能有界退出。
+    private static let operationTimeout: TimeInterval = 25
 
     private let heartbeatInterval: Duration
     private let reconnectPolicy: SMBReconnectPolicy
@@ -190,6 +192,7 @@ public actor SMBClient {
             Log.error(.smb, "无法构造会话 host=\(address.raw)")
             throw SMBConnectionError.invalidAddress(address.raw)
         }
+        manager.timeout = Self.operationTimeout
         do {
             try await manager.connectShare(name: targetShare)
             guard !Task.isCancelled, connectGeneration == generation else {
@@ -414,6 +417,7 @@ public actor SMBClient {
         guard let manager = SMB2Manager(url: url, credential: credential) else {
             throw SMBConnectionError.invalidAddress(session.address.raw)
         }
+        manager.timeout = Self.operationTimeout
         try await manager.connectShare(name: session.share)
         return manager
     }
@@ -985,6 +989,7 @@ public actor SMBClient {
         guard let manager = SMB2Manager(url: url, credential: credential) else {
             throw SMBConnectionError.invalidAddress(address.raw)
         }
+        manager.timeout = Self.operationTimeout
 
         do {
             let shares = try await manager.listShares()

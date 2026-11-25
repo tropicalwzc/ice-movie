@@ -63,6 +63,8 @@ public final class SMBReadScheduler: @unchecked Sendable {
     private var jobs: [UInt64: Job] = [:]
     private var nextID: UInt64 = 0
     private var workerRunning = false
+    private var runningID: UInt64?
+    private var runningTimedOutID: UInt64?
     private var stopped = false
     private var limitBytesPerSecond = 0
     private let label: String
@@ -89,7 +91,8 @@ public final class SMBReadScheduler: @unchecked Sendable {
         Log.info(.smb, "读调度限速=\(max(0, bytesPerSecond) / 1024)KB/s")
     }
 
-    /// 提交一次读取。超时与断连都会让调用方立即收到错误，而不是无限等待。
+    /// 提交一次读取。排队任务超时立即返回；运行中的同步 SMB 操作会先标记超时，
+    /// 等底层真正退出后再返回，保证旧操作退出前不会重开句柄或启动下一次读取。
     public func submit(
         owner: UUID? = nil,
         priority: SMBReadPriority,
@@ -196,18 +199,26 @@ public final class SMBReadScheduler: @unchecked Sendable {
                 continue
             }
             let limit = limitBytesPerSecond
+            runningID = id
             condition.unlock()
 
             let startedAt = Date()
-            let result: Result<Data, Error>
+            var result: Result<Data, Error>
             do {
                 result = .success(try job.operation())
             } catch {
                 result = .failure(error)
             }
 
+            condition.lock()
+            let timedOut = runningTimedOutID == id
+            runningID = nil
+            runningTimedOutID = nil
+            condition.unlock()
+
             // 带宽验收用：按单次读取大小折算应耗时间，超出部分补足。
-            if limit > 0, case .success(let data) = result {
+            // 已超时的任务直接交付，不再增加无意义的限速等待。
+            if !timedOut, limit > 0, case .success(let data) = result {
                 let expected = Double(data.count) / Double(limit)
                 let elapsed = Date().timeIntervalSince(startedAt)
                 if expected > elapsed {
@@ -220,6 +231,9 @@ public final class SMBReadScheduler: @unchecked Sendable {
             condition.unlock()
 
             if shouldResume {
+                if timedOut {
+                    result = .failure(SMBReadError.timeout(job.timeout))
+                }
                 let waitMS = Int(startedAt.timeIntervalSince(job.enqueuedAt) * 1000)
                 let runMS = Int(Date().timeIntervalSince(startedAt) * 1000)
                 switch result {
@@ -258,10 +272,19 @@ public final class SMBReadScheduler: @unchecked Sendable {
 
     private func expire(id: UInt64) {
         condition.lock()
-        guard let job = jobs.removeValue(forKey: id) else {
+        guard let job = jobs[id] else {
             condition.unlock()
             return
         }
+        if runningID == id {
+            // 同步 pread 不能被定时器安全中断。延迟到 operation 真正退出后再交付
+            // timeout，避免调用方提前重开句柄，与仍持有 context 锁的旧读取重叠。
+            runningTimedOutID = id
+            condition.unlock()
+            Log.notice(.smb, "运行中读取标记超时 \(job.priority.label)，等待底层退出")
+            return
+        }
+        jobs.removeValue(forKey: id)
         pending.removeAll { $0 == id }
         condition.broadcast()
         condition.unlock()

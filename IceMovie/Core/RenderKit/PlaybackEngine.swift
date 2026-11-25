@@ -4,6 +4,7 @@ import CoreMedia
 import DemuxKit
 import Foundation
 import IceCore
+import UIKit
 
 /// 播放引擎：把「解封装 → 音频解码/视频封装 → 输出 → 主时钟」串起来。
 ///
@@ -260,10 +261,8 @@ public final class PlaybackEngine: @unchecked Sendable {
             let pipeline = VideoPacketPipeline { [weak self] packet, generation in
                 self?.processVideoPacket(packet, generation: generation)
             }
-            pipeline.onOverflow = { [weak self] in
-                DispatchQueue.main.async {
-                    self?.videoRenderer?.invalidateForPacketDrop()
-                }
+            pipeline.onOverflow = { [weak self] generation in
+                self?.videoRenderer?.invalidateForPacketDrop(generation: generation)
             }
             videoPipeline = pipeline
         }
@@ -571,6 +570,18 @@ public final class PlaybackEngine: @unchecked Sendable {
                 queue: .main
             ) { [weak self] notification in
                 self?.handleAudioRouteChange(notification)
+            }
+        )
+        audioObservers.append(
+            center.addObserver(
+                forName: UIApplication.didReceiveMemoryWarningNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                guard let self else { return }
+                self.reader.handleMemoryPressure()
+                self.videoRenderer?.handleMemoryPressure()
+                Log.notice(.render, "内存警告：已收缩播放缓存")
             }
         )
     }
@@ -1152,7 +1163,8 @@ public final class PlaybackEngine: @unchecked Sendable {
         guard videoPipeline?.isCurrent(generation) ?? true else { return }
         videoRenderer.enqueue(
             sample,
-            isKeyframe: packet.pointee.flags & AV_PKT_FLAG_KEY != 0
+            isKeyframe: packet.pointee.flags & AV_PKT_FLAG_KEY != 0,
+            generation: generation
         )
 
         let firstState = lock.withLock { () -> (needsFirst: Bool, startedAt: Double?) in
@@ -1266,13 +1278,14 @@ public final class PlaybackEngine: @unchecked Sendable {
         }
         resetBufferStallState()
         videoPipeline?.flush()
+        let videoGeneration = videoPipeline?.currentGeneration ?? 0
         lock.withLock { subtitleDecoder }?.reset()
         decoder?.reset(to: target)
         output?.reset()
         // output.reset() 清掉旧音频锚点后再移动主时钟，最后重置显示层，
         // 保证 tick 不会看到“新时间基 + 旧时钟”的组合。
         clock.seek(to: target)
-        videoRenderer?.reset(to: target)
+        videoRenderer?.reset(to: target, generation: videoGeneration)
         // 只有主时钟本来就在播放时才立刻恢复音频；起播缓冲阶段时钟是暂停的，
         // 先 play 会让音频独自跑出十几秒，随后主时钟再追音频造成音画不同步。
         if currentWantsPlay, clock.isPlaying { output?.play() }

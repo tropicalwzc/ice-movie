@@ -104,6 +104,11 @@ public protocol BufferRetentionProviding: AnyObject {
     func setRetainBackBytes(_ bytes: Int64)
 }
 
+/// 内存警告时收缩播放缓存；只影响内存窗口，不改变播放位置。
+public protocol MemoryPressureHandling: AnyObject, Sendable {
+    func handleMemoryPressure()
+}
+
 public enum ByteSourceError: LocalizedError, Sendable {
     case closed
     case outOfRange(offset: Int64, count: Int)

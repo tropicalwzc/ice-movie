@@ -425,7 +425,7 @@ public actor ContainerHeaderCache {
 public final class CachedByteSource: ByteSource, ReadStatsProviding,
     BufferMetricsProviding, NetworkSpeedProviding, PrefetchControlling, PrefetchCancelling,
     BufferSupplyProviding, SeekCacheProviding, SeekAwareByteSource, BufferRetentionProviding,
-    CachePhaseControlling, ReadCancelling, @unchecked Sendable {
+    CachePhaseControlling, ReadCancelling, MemoryPressureHandling, @unchecked Sendable {
     private let base: any ByteSource
     private let cache: ContainerHeaderCache?
     private let namespace: String
@@ -627,6 +627,10 @@ public final class CachedByteSource: ByteSource, ReadStatsProviding,
 
     public func setPlayhead(byteOffset: Int64) {
         (base as? SeekCacheProviding)?.setPlayhead(byteOffset: byteOffset)
+    }
+
+    public func handleMemoryPressure() {
+        (base as? MemoryPressureHandling)?.handleMemoryPressure()
     }
 
     public func bufferedBytes(from offset: Int64) -> Int64 {

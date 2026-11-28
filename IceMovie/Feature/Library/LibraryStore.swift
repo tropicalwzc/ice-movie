@@ -208,6 +208,8 @@ final class LibraryStore {
     private(set) var photoLibraryTargetPath: String?
     private(set) var availableShares: [String] = []
     private(set) var isSwitchingShare = false
+    @ObservationIgnored private var shareRefreshTask: Task<[String], Error>?
+    @ObservationIgnored private var shareRefreshToken: UUID?
 
     private let thumbnails: ThumbnailService
     /// 目录封面独立单并发，避免读取内部视频时挤占可见视频封面的并发槽。
@@ -548,17 +550,46 @@ final class LibraryStore {
     // MARK: - 导航
 
     /// 枚举当前主机上的共享。失败时至少保留当前共享，不影响播放与浏览。
+    /// 侧栏和后台索引可能同时请求，必须单飞，避免两个临时 SMB manager 互相抢占。
     func refreshShares() async {
-        do {
-            let names = try await source.availableShares()
-            availableShares = names.contains(source.shareName)
-                ? names
-                : [source.shareName] + names
-            Log.info(.app, "可用共享 host=\(source.hostName) 数量=\(availableShares.count)")
-        } catch {
-            availableShares = [source.shareName]
-            Log.notice(.app, "共享枚举不可用，仅保留当前共享：\(error.localizedDescription)")
+        if let shareRefreshTask {
+            do {
+                applyShares(try await shareRefreshTask.value)
+            } catch {
+                applyShareRefreshFailure(error)
+            }
+            return
         }
+
+        let token = UUID()
+        let task = Task { [source] in
+            try await source.availableShares()
+        }
+        shareRefreshTask = task
+        shareRefreshToken = token
+        defer {
+            if shareRefreshToken == token {
+                shareRefreshTask = nil
+                shareRefreshToken = nil
+            }
+        }
+        do {
+            applyShares(try await task.value)
+        } catch {
+            applyShareRefreshFailure(error)
+        }
+    }
+
+    private func applyShares(_ names: [String]) {
+        availableShares = names.contains(source.shareName)
+            ? names
+            : [source.shareName] + names
+        Log.info(.app, "可用共享 host=\(source.hostName) 数量=\(availableShares.count)")
+    }
+
+    private func applyShareRefreshFailure(_ error: Error) {
+        availableShares = [source.shareName]
+        Log.notice(.app, "共享枚举不可用，仅保留当前共享：\(error.localizedDescription)")
     }
 
     /// 在同一主机内切换共享：复用凭据，清空旧共享的目录/封面缓存后回到新共享根。

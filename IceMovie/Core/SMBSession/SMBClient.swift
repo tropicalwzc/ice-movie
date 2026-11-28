@@ -40,13 +40,14 @@ public enum SMBConnectionError: LocalizedError, Sendable {
     case authenticationFailed(String)
     case staleHandle(String)
     case notConnected
+    case fileNotFound(String)
     case alreadyExists(String)
     case failed(String)
 
     /// 认证与地址类错误重试没有意义；网络与句柄类错误可以尝试重连后重试一次。
     public var isRecoverable: Bool {
         switch self {
-        case .authenticationFailed, .invalidAddress, .nameNotResolved, .alreadyExists:
+        case .authenticationFailed, .invalidAddress, .nameNotResolved, .fileNotFound, .alreadyExists:
             false
         case .unreachable, .staleHandle, .notConnected, .failed:
             true
@@ -67,6 +68,8 @@ public enum SMBConnectionError: LocalizedError, Sendable {
             "文件句柄已失效，会话可能已断开：\(detail)"
         case .notConnected:
             "尚未连接共享"
+        case .fileNotFound(let detail):
+            "文件不存在或已被移动：\(detail)"
         case .alreadyExists(let path):
             "目标文件已存在，未覆盖：\(path)"
         case .failed(let detail):
@@ -85,7 +88,7 @@ public actor SMBClient {
         let share: String
     }
 
-    private struct SessionCredentials: Sendable {
+    private struct SessionCredentials: Equatable, Sendable {
         let address: SMBHostAddress
         let user: String
         let password: String
@@ -98,6 +101,10 @@ public actor SMBClient {
     private var session: SessionCredentials?
     private var heartbeatTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
+    private var reconnectToken: UUID?
+    private var reconnectNowTask: Task<Void, Error>?
+    private var reconnectNowToken: UUID?
+    private var lastReconnectError: SMBConnectionError?
     private var connectTask: Task<Void, Error>?
     private var connectTaskKey: ConnectKey?
     private var connectGeneration = 0
@@ -105,6 +112,26 @@ public actor SMBClient {
     private let readScheduler = SMBReadScheduler(label: "smb-read")
     /// 必须低于播放调度器的 30 秒期限，让不可取消的同步 pread 能有界退出。
     private static let operationTimeout: TimeInterval = 25
+    /// 首次连接与自动重连共用同一套解析重试；覆盖路由器 DNS 刚重启/Wi-Fi 漫游窗口。
+    private static let resolutionRetryDelays: [Duration] = [
+        .zero,
+        .milliseconds(300),
+        .milliseconds(800),
+        .seconds(1.8),
+    ]
+    /// 进程内最近成功地址只作 DNS 故障时的重连回退，不作为持久化身份。
+    private static let resolutionFallbackAge: TimeInterval = 30 * 60
+    private var resolvedAddressCache = SMBResolvedAddressCache()
+
+    private struct ResolvedEndpoint {
+        let url: URL
+        let usedFallback: Bool
+    }
+
+    enum ErrorContext {
+        case connection
+        case fileOperation
+    }
 
     private let heartbeatInterval: Duration
     private let reconnectPolicy: SMBReconnectPolicy
@@ -208,6 +235,8 @@ public actor SMBClient {
                 password: password,
                 share: targetShare
             )
+            rememberResolvedAddress(address, url: url)
+            lastReconnectError = nil
             state = .connected
             startHeartbeat()
             Log.info(.smb, "共享已连接 share=\(targetShare) 耗时=\(Self.milliseconds(since: began))")
@@ -217,16 +246,18 @@ public actor SMBClient {
                 throw CancellationError()
             }
             Self.logRaw(error)
-            var mapped = Self.map(error, host: address.raw)
+            var mapped = Self.map(error, host: address.raw, context: .connection)
             // libsmb2 在端口未监听时常把底层失败折叠成 EPERM，单看错误码无法与协议问题区分。
             // 只有在归类为「连接失败」时补一次 TCP 探测，避免把主机不可达误报成认证/权限问题。
             if case .failed(let detail) = mapped {
+                let probeHost = url.host ?? address.host
+                let probePort = UInt16(url.port ?? address.port ?? 445)
                 let reachable = await Self.isTCPReachable(
-                    host: address.host,
-                    port: UInt16(address.port ?? 445)
+                    host: probeHost,
+                    port: probePort
                 )
                 if !reachable {
-                    mapped = .unreachable("TCP \(address.endpointDescription):445 无响应（\(detail)）")
+                    mapped = .unreachable("TCP \(probeHost):\(probePort) 无响应（\(detail)）")
                 }
             }
             state = .failed(mapped.localizedDescription)
@@ -275,14 +306,21 @@ public actor SMBClient {
         connectTask?.cancel()
         connectTask = nil
         connectTaskKey = nil
+        // 用户主动断开可能同时切换 Wi-Fi/热点，不能把旧网络地址带入下一次连接。
+        resolvedAddressCache.removeAll()
         await teardownCurrentSession()
     }
 
     private func teardownCurrentSession() async {
         heartbeatTask?.cancel()
         reconnectTask?.cancel()
+        reconnectNowTask?.cancel()
         heartbeatTask = nil
         reconnectTask = nil
+        reconnectToken = nil
+        reconnectNowTask = nil
+        reconnectNowToken = nil
+        lastReconnectError = nil
         session = nil
         state = .idle
         readScheduler.cancelAll(error: .disconnected)
@@ -316,14 +354,18 @@ public actor SMBClient {
     }
 
     private func heartbeatTick() async {
+        let generation = connectGeneration
         guard let manager, state.isConnected else { return }
         do {
             try await manager.echo()
             Log.debug(.smb, "心跳成功 host=\(connectedHost ?? "-")")
         } catch {
+            guard generation == connectGeneration, self.manager === manager else { return }
             Log.notice(.smb, "心跳失败，进入自动重连 \(error.localizedDescription)")
             state = .reconnecting(attempt: 0)
             await reconnectWithBackoff()
+            // 旧会话的重连结果不能取消新会话刚启动的心跳。
+            guard generation == connectGeneration else { return }
             if !state.isConnected {
                 // 重连失败：停掉心跳，保留界面状态，等待用户手动重连。
                 heartbeatTask?.cancel()
@@ -338,36 +380,52 @@ public actor SMBClient {
             return
         }
 
+        let token = UUID()
         let task = Task { [weak self] in
             guard let self else { return }
             await self.runReconnectLoop(session: session)
         }
         reconnectTask = task
+        reconnectToken = token
         await task.value
-        reconnectTask = nil
+        // 旧会话退避结束时不能清掉新会话已经安装的重连任务。
+        if reconnectToken == token {
+            reconnectTask = nil
+            reconnectToken = nil
+        }
     }
 
     private func runReconnectLoop(session: SessionCredentials) async {
+        let generation = connectGeneration
         for attempt in 1...max(1, reconnectPolicy.maxAttempts) {
             guard let delay = reconnectPolicy.delay(forAttempt: attempt) else { break }
-            state = .reconnecting(attempt: attempt)
             Log.notice(
                 .smb,
                 "重连退避 attempt=\(attempt)/\(reconnectPolicy.maxAttempts) 间隔=\(delay)s"
             )
             try? await Task.sleep(for: .seconds(delay))
-            if Task.isCancelled { return }
+            guard !Task.isCancelled, isCurrentSession(session, generation: generation) else {
+                return
+            }
+            state = .reconnecting(attempt: attempt)
 
             do {
                 let manager = try await makeManager(session: session)
-                self.manager = manager
-                connectedHost = session.address.raw
-                connectedShare = session.share
-                state = .connected
+                guard !Task.isCancelled, isCurrentSession(session, generation: generation) else {
+                    try? await manager.disconnectShare(gracefully: false)
+                    return
+                }
+                lastReconnectError = nil
+                installReconnectedManager(manager, session: session)
                 Log.info(.smb, "重连成功 attempt=\(attempt) host=\(session.address.raw)")
                 return
+            } catch is CancellationError {
+                return
             } catch {
-                let mapped = Self.map(error, host: session.address.raw)
+                guard isCurrentSession(session, generation: generation) else { return }
+                let mapped = (error as? SMBConnectionError)
+                    ?? Self.map(error, host: session.address.raw, context: .connection)
+                lastReconnectError = mapped
                 if !mapped.isRecoverable {
                     state = .failed(mapped.localizedDescription)
                     Log.error(.smb, "重连停止：\(mapped.localizedDescription)")
@@ -379,46 +437,113 @@ public actor SMBClient {
                 )
             }
         }
+        guard isCurrentSession(session, generation: generation) else { return }
         state = .failed("连续 \(reconnectPolicy.maxAttempts) 次重连失败")
         Log.error(.smb, "重连停止：达到最大尝试次数")
     }
 
     /// 请求级修复：只尝试一次，成功后就地恢复，避免目录请求等待完整退避。
+    /// 与心跳重连共用单飞状态，避免两个 manager 同时安装。
     private func reconnectNow() async throws {
         if let connectTask {
             try await connectTask.value
             if manager != nil { return }
         }
+        if let reconnectTask {
+            await reconnectTask.value
+            if manager != nil { return }
+            throw lastReconnectError ?? SMBConnectionError.notConnected
+        }
+        if let reconnectNowTask {
+            try await reconnectNowTask.value
+            return
+        }
         guard let session else { throw SMBConnectionError.notConnected }
+        let generation = connectGeneration
+        let token = UUID()
+        let task = Task { [weak self] in
+            guard let self else { throw CancellationError() }
+            try await self.performRequestReconnect(session: session, generation: generation)
+        }
+        reconnectNowTask = task
+        reconnectNowToken = token
+        defer {
+            if reconnectNowToken == token {
+                reconnectNowTask = nil
+                reconnectNowToken = nil
+            }
+        }
+        try await task.value
+    }
+
+    private func performRequestReconnect(
+        session: SessionCredentials,
+        generation: Int
+    ) async throws {
         do {
             let manager = try await makeManager(session: session)
-            self.manager = manager
-            connectedHost = session.address.raw
-            connectedShare = session.share
-            state = .connected
+            guard !Task.isCancelled, isCurrentSession(session, generation: generation) else {
+                try? await manager.disconnectShare(gracefully: false)
+                throw CancellationError()
+            }
+            lastReconnectError = nil
+            installReconnectedManager(manager, session: session)
             startHeartbeat()
             Log.info(.smb, "按请求重连成功 host=\(session.address.raw)")
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
-            let mapped = Self.map(error, host: session.address.raw)
+            guard isCurrentSession(session, generation: generation) else {
+                throw CancellationError()
+            }
+            let mapped = (error as? SMBConnectionError)
+                ?? Self.map(error, host: session.address.raw, context: .connection)
+            lastReconnectError = mapped
             state = .failed(mapped.localizedDescription)
             throw mapped
         }
     }
 
-    private func makeManager(session: SessionCredentials) async throws -> SMB2Manager {
-        guard let url = session.address.url else {
-            throw SMBConnectionError.invalidAddress(session.address.raw)
+    private func isCurrentSession(_ session: SessionCredentials, generation: Int) -> Bool {
+        connectGeneration == generation && self.session == session
+    }
+
+    private func installReconnectedManager(
+        _ newManager: SMB2Manager,
+        session: SessionCredentials
+    ) {
+        let previous = manager
+        manager = newManager
+        connectedHost = session.address.raw
+        connectedShare = session.share
+        state = .connected
+        if let previous {
+            Task.detached(priority: .utility) {
+                try? await previous.disconnectShare(gracefully: false)
+            }
         }
+    }
+
+    private func makeManager(session: SessionCredentials) async throws -> SMB2Manager {
+        // 心跳/请求级重连也必须先重新解析，并在 DNS 短暂失败时复用最近成功 IPv4。
+        let endpoint = try await resolvedEndpoint(
+            for: session.address,
+            purpose: "重连",
+            allowFallback: true
+        )
         let credential = URLCredential(
             user: session.user,
             password: session.password,
             persistence: .forSession
         )
-        guard let manager = SMB2Manager(url: url, credential: credential) else {
+        guard let manager = SMB2Manager(url: endpoint.url, credential: credential) else {
             throw SMBConnectionError.invalidAddress(session.address.raw)
         }
         manager.timeout = Self.operationTimeout
         try await manager.connectShare(name: session.share)
+        if !endpoint.usedFallback {
+            rememberResolvedAddress(session.address, url: endpoint.url)
+        }
         return manager
     }
 
@@ -993,11 +1118,12 @@ public actor SMBClient {
 
         do {
             let shares = try await manager.listShares()
+            rememberResolvedAddress(address, url: url)
             Log.info(.smb, "共享枚举成功 数量=\(shares.count) 耗时=\(Self.milliseconds(since: began))")
             return shares.map { SMBShare(name: $0.name, comment: $0.comment) }
         } catch {
             Self.logRaw(error)
-            let mapped = Self.map(error, host: address.raw)
+            let mapped = Self.map(error, host: address.raw, context: .connection)
             Log.error(.smb, "共享枚举失败 \(mapped.localizedDescription)")
             throw mapped
         }
@@ -1063,7 +1189,8 @@ public actor SMBClient {
 
     // MARK: - 内部
 
-    /// 归一化地址并重新解析名称。每次连接都走同一条路径，不缓存 IP（design.md D11）。
+    /// 归一化地址并重新解析名称。每次连接都先走 DNS；仅在 DNS 短暂失败时
+    /// 使用进程内最近成功地址作为重连回退，持久化身份仍是原始主机名（D11）。
     private func prepareEndpoint(input: String) async throws -> (SMBHostAddress, URL) {
         let address: SMBHostAddress
         do {
@@ -1078,57 +1205,97 @@ public actor SMBClient {
             "地址归一化 raw=\(address.raw) host=\(address.host) port=\(address.port.map(String.init) ?? "默认") "
                 + "share=\(address.share ?? "-")"
         )
+        let endpoint = try await resolvedEndpoint(
+            for: address,
+            purpose: "连接",
+            allowFallback: false
+        )
+        return (address, endpoint.url)
+    }
 
+    /// 首次连接、请求级重连和心跳重连统一走这里，避免重连绕过 IPv4 优先策略。
+    /// 回退只允许用于已有会话的重连，且只针对 `EAI_AGAIN` 这类临时 DNS 故障。
+    private func resolvedEndpoint(
+        for address: SMBHostAddress,
+        purpose: String,
+        allowFallback: Bool
+    ) async throws -> ResolvedEndpoint {
         let began = Date()
-        var resolved: [String] = []
         var lastError: Error?
-        for attempt in 1...3 {
+        for (index, delay) in Self.resolutionRetryDelays.enumerated() {
+            if delay != .zero {
+                try? await Task.sleep(for: delay)
+            }
+            try Task.checkCancellation()
             do {
-                resolved = try await SMBHostResolver.resolveAsync(address)
-                lastError = nil
-                break
+                let resolved = try await SMBHostResolver.resolveAsync(address)
+                let ordered = SMBHostResolver.orderedAddresses(resolved)
+                // 只覆盖 IPv4。AMSMB2 会把 URL.host 直接交给 libsmb2，IPv6
+                // 字面量会丢失方括号；没有 IPv4 时继续让 libsmb2 解析主机名。
+                let preferredIPv4 = SMBHostResolver.preferredIPv4(ordered)
+                guard let url = address.url(hostOverride: preferredIPv4) ?? address.url() else {
+                    throw SMBHostResolutionError(
+                        host: address.host,
+                        status: EAI_NONAME,
+                        detail: "解析结果为空"
+                    )
+                }
+                Log.info(
+                    .smb,
+                    "名称解析成功 purpose=\(purpose) host=\(address.host) -> "
+                        + "\(ordered.joined(separator: ",")) 耗时=\(Self.milliseconds(since: began))"
+                )
+                Log.info(
+                    .smb,
+                    "连接地址候选 purpose=\(purpose) host=\(address.raw) -> "
+                        + "\(preferredIPv4 ?? address.host)"
+                )
+                return ResolvedEndpoint(url: url, usedFallback: false)
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 lastError = error
+                let attempt = index + 1
                 Log.error(
                     .smb,
-                    "名称解析失败 host=\(address.host) 尝试=\(attempt)/3 "
+                    "名称解析失败 purpose=\(purpose) host=\(address.host) "
+                        + "尝试=\(attempt)/\(Self.resolutionRetryDelays.count) "
                         + "耗时=\(Self.milliseconds(since: began)) \(error.localizedDescription)"
                 )
-                if attempt < 3 {
-                    try? await Task.sleep(for: .milliseconds(600))
-                }
             }
         }
-        if let lastError {
-            throw lastError
+
+        let now = Date()
+        let transientDNSFailure = (lastError as? SMBHostResolutionError)?.isTransient == true
+        if allowFallback,
+           transientDNSFailure,
+           let cached = resolvedAddressCache.address(
+               for: address.host,
+               now: now,
+               maxAge: Self.resolutionFallbackAge
+           ),
+           let url = address.url(hostOverride: cached) {
+            Log.notice(
+                .smb,
+                "DNS 临时不可用，使用进程内最近成功地址 purpose=\(purpose) "
+                    + "host=\(address.raw) -> \(cached)"
+            )
+            return ResolvedEndpoint(url: url, usedFallback: true)
         }
-        Log.info(
-            .smb,
-            "名称解析成功 host=\(address.host) -> \(resolved.joined(separator: ",")) "
-                + "耗时=\(Self.milliseconds(since: began))"
+
+        if let resolution = lastError as? SMBHostResolutionError {
+            throw SMBConnectionError.nameNotResolved(resolution.host)
+        }
+        throw lastError ?? SMBConnectionError.nameNotResolved(address.raw)
+    }
+
+    private func rememberResolvedAddress(_ address: SMBHostAddress, url: URL) {
+        guard let resolvedHost = url.host, !resolvedHost.isEmpty else { return }
+        resolvedAddressCache.remember(
+            host: address.host,
+            address: resolvedHost,
+            at: Date()
         )
-
-        // IPv4 优先：局域网 SMB 的 IPv4 路径最稳；iOS 的 IPv6 link-local 地址
-        // 常带 scope id，libsmb2 直连容易超时。名称仍每次重新解析，不缓存 IP。
-        let ipv4 = resolved.first {
-            $0.contains(".") && !$0.contains(":") && !$0.hasPrefix("169.254.")
-        } ?? resolved.first { $0.contains(".") && !$0.contains(":") }
-
-        let url: URL?
-        if let ipv4 {
-            var text = "smb://\(ipv4)"
-            if let port = address.port {
-                text += ":\(port)"
-            }
-            url = URL(string: text)
-            Log.info(.smb, "连接地址优先 IPv4 host=\(address.raw) -> \(ipv4)")
-        } else {
-            url = address.url
-        }
-        guard let url else {
-            throw SMBConnectionError.invalidAddress(address.raw)
-        }
-        return (address, url)
     }
 
     static func makeEntry(_ item: [URLResourceKey: Any]) -> SMBEntry? {
@@ -1144,7 +1311,14 @@ public actor SMBClient {
         Log.notice(.smb, "原始错误 domain=\(raw.domain) code=\(raw.code) desc=\(raw.localizedDescription)")
     }
 
-    static func map(_ error: any Error, host: String) -> SMBConnectionError {
+    static func map(
+        _ error: any Error,
+        host: String,
+        context: ErrorContext = .fileOperation
+    ) -> SMBConnectionError {
+        if let smbError = error as? SMBConnectionError {
+            return smbError
+        }
         let nsError = error as NSError
         let text = nsError.localizedDescription
         let lowered = text.lowercased()
@@ -1153,6 +1327,12 @@ public actor SMBClient {
         // 「端口没开」区分，所以先看原始描述里的 NT 状态，再做 errno 分类。
         if text.contains("LOGON_FAILURE") || text.contains("0xc000006d") {
             return .authenticationFailed(text)
+        }
+
+        if context == .fileOperation, isMissingFileError(error) {
+            // 旧路径/已移动文件的 ENOENT 不是连接失效，不能触发整条 SMB 重连。
+            // 连接阶段的 ENOENT 也可能是共享名错误，仍按可恢复连接错误处理。
+            return .fileNotFound(text)
         }
 
         if text.contains("INVALID_HANDLE") || text.contains("FILE_CLOSED")

@@ -108,12 +108,14 @@ public struct SMBHostAddress: Equatable, Sendable {
     }
 
     /// 传给 `SMB2Manager` 的 URL。只含主机与端口，不把共享/路径塞进去。
-    public var url: URL? {
+    /// `hostOverride` 只用于本次连接，不改变用户保存的原始地址身份。
+    public func url(hostOverride: String? = nil) -> URL? {
+        let effectiveHost = hostOverride ?? host
         var text = "smb://"
-        if host.contains(":") {
-            text += "[\(host)]"
+        if effectiveHost.contains(":") {
+            text += "[\(effectiveHost)]"
         } else {
-            text += host
+            text += effectiveHost
         }
         if let port {
             text += ":\(port)"
@@ -127,6 +129,66 @@ public struct SMBHostAddress: Equatable, Sendable {
         } else {
             host
         }
+    }
+}
+
+/// 带系统错误码的解析失败，供连接层记录 `EAI_AGAIN` 等可诊断信息。
+public struct SMBHostResolutionError: LocalizedError, Sendable, Equatable {
+    public let host: String
+    public let status: Int32
+    public let detail: String
+
+    public init(host: String, status: Int32, detail: String) {
+        self.host = host
+        self.status = status
+        self.detail = detail
+    }
+
+    public var errorDescription: String? {
+        "名称解析失败 host=\(host) status=\(status) \(detail)"
+    }
+
+    public var isTransient: Bool {
+        status == EAI_AGAIN
+    }
+}
+
+/// 进程内最近成功地址。只在 DNS 暂时不可用时作为重连回退，
+/// 持久化身份仍是用户输入的原始主机名。
+public struct SMBResolvedAddressCache: Sendable {
+    public struct Entry: Sendable, Equatable {
+        public let address: String
+        public let recordedAt: Date
+
+        public init(address: String, recordedAt: Date) {
+            self.address = address
+            self.recordedAt = recordedAt
+        }
+    }
+
+    private var entries: [String: Entry] = [:]
+
+    public init() {}
+
+    public mutating func remember(host: String, address: String, at date: Date) {
+        entries[host.lowercased()] = Entry(address: address, recordedAt: date)
+    }
+
+    public func address(
+        for host: String,
+        now: Date,
+        maxAge: TimeInterval
+    ) -> String? {
+        guard let entry = entries[host.lowercased()],
+              now.timeIntervalSince(entry.recordedAt) >= 0,
+              now.timeIntervalSince(entry.recordedAt) <= maxAge else {
+            return nil
+        }
+        return entry.address
+    }
+
+    public mutating func removeAll() {
+        entries.removeAll()
     }
 }
 
@@ -147,11 +209,11 @@ public enum SMBHostResolver {
         }
 
         guard status == 0 else {
-            if status == EAI_NONAME || status == EAI_AGAIN {
-                throw SMBConnectionError.nameNotResolved(address.raw)
-            }
-            let detail = String(cString: gai_strerror(status))
-            throw SMBConnectionError.failed("名称解析失败：\(detail)")
+            throw SMBHostResolutionError(
+                host: address.host,
+                status: status,
+                detail: String(cString: gai_strerror(status))
+            )
         }
 
         var addresses: [String] = []
@@ -177,9 +239,36 @@ public enum SMBHostResolver {
         }
 
         guard !addresses.isEmpty else {
-            throw SMBConnectionError.nameNotResolved(address.raw)
+            throw SMBHostResolutionError(
+                host: address.host,
+                status: EAI_NONAME,
+                detail: "没有可用地址"
+            )
         }
         return addresses
+    }
+
+    /// 连接候选顺序：全局 IPv4、其他 IPv4、全局 IPv6、链路本地 IPv6。
+    public static func orderedAddresses(_ addresses: [String]) -> [String] {
+        var seen = Set<String>()
+        let unique = addresses.filter { !$0.isEmpty && seen.insert($0).inserted }
+        let ipv4 = unique.filter { $0.contains(".") && !$0.contains(":") }
+        let ipv4Primary = ipv4.filter { !$0.hasPrefix("169.254.") && !$0.hasPrefix("127.") }
+        let ipv4Fallback = ipv4.filter { !ipv4Primary.contains($0) }
+        let ipv6 = unique.filter { $0.contains(":") }
+        let ipv6Primary = ipv6.filter { !$0.lowercased().hasPrefix("fe80:") }
+        let ipv6Fallback = ipv6.filter { !ipv6Primary.contains($0) }
+        return ipv4Primary + ipv6Primary + ipv4Fallback + ipv6Fallback
+    }
+
+    /// 只在最优先地址是 IPv4 时返回覆盖值；全局 IPv6 优先于 APIPA，
+    /// 避免把 libsmb2 强制到不可路由的 169.254 地址。
+    public static func preferredIPv4(_ addresses: [String]) -> String? {
+        guard let first = orderedAddresses(addresses).first,
+              first.contains("."), !first.contains(":") else {
+            return nil
+        }
+        return first
     }
 
     /// 在后台线程执行阻塞的 `getaddrinfo`，避免占用 Swift 并发线程。

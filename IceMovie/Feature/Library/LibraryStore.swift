@@ -225,6 +225,13 @@ final class LibraryStore {
     }
 
     private let imageCache = NSCache<NSString, UIImage>()
+    /// 退后台/内存警告的收缩订阅；`deinit` 里移除。
+    /// `nonisolated(unsafe)`：`deinit` 不是主 actor 隔离的，不能直接读隔离存储属性。
+    @ObservationIgnored nonisolated(unsafe) private var memoryTrimObserver: NSObjectProtocol?
+    /// 回前台订阅；与上面的收缩订阅成对。
+    @ObservationIgnored nonisolated(unsafe) private var foregroundObserver: NSObjectProtocol?
+    /// 退后台时是否由收缩逻辑暂停了预热；只用来区分「后台暂停」与「用户手动暂停」。
+    @ObservationIgnored private var prewarmPausedForBackground = false
     /// 图片宽高比（宽/高），用于瀑布流单元格高度；按共享命名空间 + 路径缓存。
     @ObservationIgnored private var aspectRatios: [String: CGFloat] = [:]
     @ObservationIgnored private var aspectRatiosDirty = false
@@ -528,6 +535,37 @@ final class LibraryStore {
         Self.purgeThumbnailsIfVariantChanged(stores: [thumbnailStore, folderCoverStore])
         reloadFavorites()
         ThumbnailPrewarmBackground.attach(self)
+        memoryTrimObserver = NotificationCenter.default.addObserver(
+            forName: .iceMemoryTrim,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            // `Notification` 不是 Sendable，先在隔离区外取出原因再进主 actor。
+            let reason = MemoryTrim.reason(from: notification)
+            // queue 指定 .main，AppDelegate 的广播也来自主线程，这里必然在主 actor 上。
+            MainActor.assumeIsolated {
+                guard let self, let reason else { return }
+                self.trimMemoryCaches(reason: reason)
+            }
+        }
+        foregroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.resumeThumbnailPrewarmAfterBackground()
+            }
+        }
+    }
+
+    deinit {
+        if let memoryTrimObserver {
+            NotificationCenter.default.removeObserver(memoryTrimObserver)
+        }
+        if let foregroundObserver {
+            NotificationCenter.default.removeObserver(foregroundObserver)
+        }
     }
 
     /// 缩略图算法/尺寸升级后旧文件可能包含半截图或旧分辨率，首次启动直接清空。
@@ -2208,6 +2246,48 @@ final class LibraryStore {
         SubtitleScriptCache.removeAll()
         await ContainerHeaderCache.shared?.clear()
         Log.info(.app, "本地缓存已清空（缩略图 + 目录封面 + 宽高比 + 字幕脚本 + 容器头）")
+    }
+
+    /// 退后台/内存警告时只释放内存缓存，**不删除任何落盘数据**。
+    ///
+    /// 与 `clearCaches()` 的区别：后者是设置页的「清空缓存」，会连磁盘一起删；
+    /// 这里必须保留磁盘缓存，否则每次切后台都会把用户的缩略图重新生成一遍。
+    /// 保留的项都是删掉会直接改变行为的：`searchIndex`（清了搜索结果会消失）、
+    /// `aspectRatios` / `folderCoverSelections`（已持久化且布局依赖）。
+    func trimMemoryCaches(reason: MemoryTrimReason) {
+        cancelThumbnailPrefetches()
+        // 后台继续预热只会把刚清掉的封面缓存重新填满；回前台时由
+        // `resumeThumbnailPrewarmAfterBackground()` 恢复，BGTask 也会自行 resume。
+        if reason == .didEnterBackground {
+            prewarmPausedForBackground = prewarmController?.isPaused == false
+            pauseThumbnailPrewarm()
+        }
+        imageCache.removeAllObjects()
+        folderCoverTasks.values.forEach { $0.cancel() }
+        folderCoverTasks.removeAll()
+        folderCoverCandidatesByPath.removeAll()
+        folderCoverCandidateTimestamps.removeAll()
+        folderCoverDirectoryCache.removeAll()
+        folderCoverDirectoryTimestamps.removeAll()
+        folderCoverPrefetchTask?.cancel()
+        folderCoverPrefetchTask = nil
+        // 当前目录的条目留着，否则回前台首屏要重新枚举 SMB；其余目录全部释放。
+        let keep = currentPath
+        entriesByPath = entriesByPath.filter { $0.key == keep }
+        let source = self.source
+        Task { await source.trimMemoryCaches() }
+        Log.info(
+            .app,
+            "媒体库内存缓存已收缩 原因=\(reason.rawValue) "
+                + "内存=\(MemoryFootprint.label(MemoryFootprint.currentMB))"
+        )
+    }
+
+    /// 回前台时把退后台期间暂停的预热恢复起来；用户手动暂停的状态不受影响。
+    private func resumeThumbnailPrewarmAfterBackground() {
+        guard prewarmPausedForBackground else { return }
+        prewarmPausedForBackground = false
+        resumeThumbnailPrewarm()
     }
 
     func displayTitle(for entry: MediaEntry) -> String {

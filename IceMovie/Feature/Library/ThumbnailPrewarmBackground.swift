@@ -7,6 +7,11 @@ import UIKit
 @MainActor
 enum ThumbnailPrewarmBackground {
     nonisolated static let identifier = "com.wangzicheng.icemovie.thumbnail-prewarm"
+    /// 后台预热的内存水位上限。超过就立刻收尾，不再继续解码缩略图。
+    ///
+    /// 后台进程被 jetsam 时不会有内存警告，采样到的水位是唯一能提前收手的信号；
+    /// 1.2GB 远高于前台实测峰值（~250MB），正常预热不会触发。
+    nonisolated static let memoryCeilingMB: Double = 1200
 
     nonisolated(unsafe) private static weak var store: LibraryStore?
 
@@ -72,14 +77,26 @@ enum ThumbnailPrewarmBackground {
                 + "内存=\(String(format: "%.0f", MemoryFootprint.currentMB))MB"
         )
         var ticks = 0
+        var hitCeiling = false
         while controller.isActive, !expired.isMarked, !Task.isCancelled {
             try? await Task.sleep(for: .seconds(1))
             ticks += 1
+            let footprint = MemoryFootprint.currentMB
+            if footprint >= Self.memoryCeilingMB {
+                hitCeiling = true
+                Log.notice(
+                    .thumbnail,
+                    "后台预热达到内存上限，提前收尾 "
+                        + "内存=\(String(format: "%.0f", footprint))MB "
+                        + "上限=\(Int(Self.memoryCeilingMB))MB"
+                )
+                break
+            }
             if ticks % 10 == 0 {
                 Log.info(
                     .thumbnail,
                     "后台预热采样 进度=\(controller.completed)/\(controller.total) "
-                        + "内存=\(String(format: "%.0f", MemoryFootprint.currentMB))MB "
+                        + "内存=\(String(format: "%.0f", footprint))MB "
                         + "峰值=\(String(format: "%.0f", MemoryFootprint.peakMB))MB"
                 )
             }
@@ -92,10 +109,11 @@ enum ThumbnailPrewarmBackground {
             "后台预热结束 进度=\(controller.completed)/\(controller.total) "
                 + "内存=\(String(format: "%.0f", MemoryFootprint.currentMB))MB "
                 + "峰值=\(String(format: "%.0f", MemoryFootprint.peakMB))MB "
-                + "过期=\(expired.isMarked)"
+                + "过期=\(expired.isMarked) 触顶=\(hitCeiling)"
         )
         task.setTaskCompleted(success: true)
-        if controller.isActive {
+        // 触顶说明本轮预算已经不够，继续排下一次只会再被系统回收一次。
+        if controller.isActive, !hitCeiling {
             schedule()
         }
     }

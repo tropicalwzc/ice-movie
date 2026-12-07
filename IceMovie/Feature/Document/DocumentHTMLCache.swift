@@ -1,4 +1,5 @@
 import Foundation
+import IceCore
 import MediaLibraryKit
 
 /// 会话内 Markdown HTML 缓存。
@@ -13,6 +14,18 @@ final class DocumentHTMLCache {
 
     private init() {
         cache.totalCostLimit = 16 * 1024 * 1024
+        // 单例进程内常驻：NSCache 自带的内存压力淘汰在后台并不可靠，
+        // 退后台/内存警告时必须主动清一次。
+        NotificationCenter.default.addObserver(
+            forName: .iceMemoryTrim,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            // queue 指定 .main，AppDelegate 的广播也来自主线程，这里必然在主 actor 上。
+            MainActor.assumeIsolated {
+                self?.purge()
+            }
+        }
     }
 
     func html(for entry: MediaEntry, namespace: String) -> String? {
@@ -25,6 +38,12 @@ final class DocumentHTMLCache {
             forKey: key(for: entry, namespace: namespace) as NSString,
             cost: html.utf8.count
         )
+    }
+
+    /// 只释放内存中的 HTML；重新打开文档时会重新渲染。
+    func purge() {
+        cache.removeAllObjects()
+        Log.debug(.app, "文档 HTML 内存缓存已清空")
     }
 
     private func key(for entry: MediaEntry, namespace: String) -> String {

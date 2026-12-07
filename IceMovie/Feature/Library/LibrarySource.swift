@@ -59,6 +59,9 @@ protocol LibrarySource: LibraryDirectoryLoading, ThumbnailByteSourceProvider, Se
     func makeSearchIndexSource(share: String) async throws -> (any LibrarySource)?
     /// 释放临时索引数据源。当前共享的正式数据源不应调用。
     func disconnect() async
+
+    /// 退后台/内存警告时释放数据源自己持有的内存缓存；不得删除落盘数据。
+    func trimMemoryCaches() async
 }
 
 enum LibrarySourceError: LocalizedError {
@@ -84,6 +87,7 @@ extension LibrarySource {
     func setReadLimitForTesting(kbps: Int) async {}
     func makeSearchIndexSource(share: String) async throws -> (any LibrarySource)? { nil }
     func disconnect() async {}
+    func trimMemoryCaches() async {}
     func availableShares() async throws -> [String] { [shareName] }
     func changeShare(_ share: String) async throws {
         throw LibrarySourceError.unsupportedShareSwitch
@@ -121,6 +125,9 @@ actor SMBLibrarySource: LibrarySource {
     private let credentials: Credentials?
     private var connected: Bool
     /// 最近一次浏览目录的原始条目；字幕扫描直接复用，避免再走一次 SMB 枚举。
+    ///
+    /// 只有 30 秒新鲜度判断，没有淘汰：大共享遍历过的目录会一直留在这里。
+    /// 退后台时整体清空，重新枚举即可恢复。
     private var rawEntryCache: [String: (items: [SMBEntry], at: Date)] = [:]
 
     struct Credentials: Sendable {
@@ -221,12 +228,23 @@ actor SMBLibrarySource: LibrarySource {
         try await ensureConnected()
         try await client.changeShare(target)
         shareNameValue = target
+        // 缓存只按路径分键；切换共享后旧共享的目录条目会按相同路径被误命中。
+        rawEntryCache.removeAll()
         Log.info(.smb, "媒体库切换共享 host=\(hostNameValue) share=\(target)")
     }
 
     /// 冷启动自动恢复时先显式连接，成功后再进入媒体库，失败则回到连接页。
     func connect() async throws {
         try await ensureConnected()
+    }
+
+    /// 退后台/内存警告：丢掉全部目录的原始条目缓存。
+    /// 这里只影响字幕扫描的二次枚举，不影响任何落盘数据。
+    func trimMemoryCaches() async {
+        let dropped = rawEntryCache.count
+        guard dropped > 0 else { return }
+        rawEntryCache.removeAll()
+        Log.info(.smb, "数据源内存缓存已收缩 目录条目=\(dropped)")
     }
 
     func openByteSource(path: String) async throws -> any ByteSource {

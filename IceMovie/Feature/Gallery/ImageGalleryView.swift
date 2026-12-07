@@ -12,6 +12,8 @@ struct ImageGalleryView: View {
     @State private var currentID: String?
     @State private var isZoomed = false
     @State private var memoryWarningToken = 0
+    @State private var backgroundToken = 0
+    @State private var foregroundToken = 0
     @State private var rotations: [String: Int] = [:]
     @State private var activeModel: ImagePageModel?
     @State private var isSaving = false
@@ -63,6 +65,14 @@ struct ImageGalleryView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
             memoryWarningToken += 1
+        }
+        // 退后台时系统不保证给内存警告：当前页的压缩原图（上限 64MB）+ 解码位图
+        // + Live Photo 动态数据（上限 256MB）必须主动放掉，回前台再重读。
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+            backgroundToken += 1
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+            foregroundToken += 1
         }
         .alert("覆盖原照片？", isPresented: $showSaveConfirmation) {
             Button("取消", role: .cancel) {}
@@ -131,6 +141,8 @@ struct ImageGalleryView: View {
                                 isCurrent: currentID == entry.id,
                                 targetPixelSize: targetPixelSize,
                                 memoryWarningToken: memoryWarningToken,
+                                backgroundToken: backgroundToken,
+                                foregroundToken: foregroundToken,
                                 rotation: rotations[entry.id] ?? 0,
                                 onModelReady: { model in
                                     if currentID == entry.id {

@@ -104,9 +104,24 @@ public protocol BufferRetentionProviding: AnyObject {
     func setRetainBackBytes(_ bytes: Int64)
 }
 
-/// 内存警告时收缩播放缓存；只影响内存窗口，不改变播放位置。
+/// 播放缓存的内存预算控制；只影响内存窗口，不改变播放位置。
 public protocol MemoryPressureHandling: AnyObject, Sendable {
+    /// 系统内存警告：立即清空缓存，并**本会话内**把预算降到降级档。
     func handleMemoryPressure()
+
+    /// 退后台/回前台切换省内存预算。
+    ///
+    /// 传 `true` 立即清空缓存并临时降级；传 `false` 恢复原预算。
+    /// 与 `handleMemoryPressure()` 分开，是因为后者是永久降级：
+    /// 用它处理前后台切换会让用户回到前台后整场播放都停在降级预算上。
+    func setMemoryBudgetReduced(_ reduced: Bool)
+}
+
+public extension MemoryPressureHandling {
+    /// 没有降级档的实现退化为「清空缓存」。
+    func setMemoryBudgetReduced(_ reduced: Bool) {
+        if reduced { handleMemoryPressure() }
+    }
 }
 
 public enum ByteSourceError: LocalizedError, Sendable {

@@ -76,6 +76,7 @@
 		3CC10309C906B48581A405F6 /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1B5E2FBCC6B2C799929630A /* RootView.swift */; };
 		3CC321B6D4620CD548FBB3C8 /* MasterClockTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA8662610A04358D7D86F572 /* MasterClockTests.swift */; };
 		3CFE81DEC461D86884F3C895 /* PDFReaderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 977F3437F801B72A1870D4FA /* PDFReaderView.swift */; };
+		3EC9AAF40DEA30C297675E65 /* MemoryTrim.swift in Sources */ = {isa = PBXBuildFile; fileRef = F6D7446B2CCEB3D09C4174B8 /* MemoryTrim.swift */; };
 		3F2012D937506440B61301C0 /* ZoomableImageView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3096E112F57D51F1531BA11F /* ZoomableImageView.swift */; };
 		3F5EEF3AD9B0D52A8FA0029D /* ThumbnailKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = DF1522221E0EE12B3F128935 /* ThumbnailKit.framework */; };
 		3FFBB84645FA33F8F63694DE /* TransferRateMeter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 912D6BC254BCD676C0E26B37 /* TransferRateMeter.swift */; };
@@ -203,6 +204,7 @@
 		9E116939F6CACB95F526D115 /* PhotoCalendarIndex.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5592B93D3AA47A93C2E9650 /* PhotoCalendarIndex.swift */; };
 		9E858593FCCFF97F74DEA596 /* SMBReconnectPolicyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB5B8062C5BE41B87F470307 /* SMBReconnectPolicyTests.swift */; };
 		9E9034F9D0486D2E140AC655 /* FileMonitoring.swift in Sources */ = {isa = PBXBuildFile; fileRef = 72DAAFF9A5B9F91918A2428F /* FileMonitoring.swift */; };
+		A4931CCCFC6FF6B8579B204E /* MemoryTrimTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB85797A0BCCB48B2178E526 /* MemoryTrimTests.swift */; };
 		A4E6BDD4CC98FF9F9F6F7DE8 /* PlaybackReadPolicyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 74F12AEBB87342410E0D2AF6 /* PlaybackReadPolicyTests.swift */; };
 		A5ABDCFF1299DAA11D62524C /* MarkdownHTMLTemplateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 85569961B830239BB1228F87 /* MarkdownHTMLTemplateTests.swift */; };
 		A663D3ACBA404B0F1D3EB9A1 /* DemuxKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = EECDD086AED4C8137BB05830 /* DemuxKit.framework */; };
@@ -905,6 +907,7 @@
 		F5035BE111D68B340F4EB26B /* PlayerStatusBadgeUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayerStatusBadgeUITests.swift; sourceTree = "<group>"; };
 		F536C1F04AD26DE91931CB43 /* AudioSelfTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioSelfTest.swift; sourceTree = "<group>"; };
 		F65AF0D4676D4DB1DE9C7A24 /* PlayerControlsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayerControlsView.swift; sourceTree = "<group>"; };
+		F6D7446B2CCEB3D09C4174B8 /* MemoryTrim.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MemoryTrim.swift; sourceTree = "<group>"; };
 		F86CF92668E4D1F7AD8CBF60 /* ImageEncoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImageEncoder.swift; sourceTree = "<group>"; };
 		F8B687C55BB0ED5F157F109D /* asn1-ber.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "asn1-ber.c"; sourceTree = "<group>"; };
 		F983B9DB3843DF817CCED6A9 /* PhotoSyncRealLibraryUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhotoSyncRealLibraryUITests.swift; sourceTree = "<group>"; };
@@ -912,6 +915,7 @@
 		FA581B0D69FD6E72AD30A1DA /* init.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = init.c; sourceTree = "<group>"; };
 		FA6552FA0E22034120EFEA7B /* TransferRateMeterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TransferRateMeterTests.swift; sourceTree = "<group>"; };
 		FA6BBEC174111E530C15F888 /* RealSMBImageAcceptanceUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RealSMBImageAcceptanceUITests.swift; sourceTree = "<group>"; };
+		FB85797A0BCCB48B2178E526 /* MemoryTrimTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MemoryTrimTests.swift; sourceTree = "<group>"; };
 		FB947DA03A35CC09FFE4528A /* smb2-signing.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "smb2-signing.h"; sourceTree = "<group>"; };
 		FBF612AEEE4E240941FDAFAA /* ImageGalleryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImageGalleryView.swift; sourceTree = "<group>"; };
 		FCC4F46777949ED43A5C14D5 /* smb2-cmd-negotiate.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "smb2-cmd-negotiate.c"; sourceTree = "<group>"; };
@@ -1085,6 +1089,7 @@
 				2EF74EEF8E4E3D784799873A /* MediaKindTests.swift */,
 				5FDF5054DA6F410E92A42D48 /* MediaTitleTests.swift */,
 				5B7B8CBB6B089170367EA59F /* MemoryFootprintTests.swift */,
+				FB85797A0BCCB48B2178E526 /* MemoryTrimTests.swift */,
 				9B2D3A8C267E70428573189F /* PhotoFileNameTests.swift */,
 				E85167A1FFBE62FC4A198516 /* PhotoLibraryAuthorizationTests.swift */,
 				6793D6986A2D007344078686 /* PhotoLibraryTargetStoreTests.swift */,
@@ -1387,6 +1392,7 @@
 				2A941B16C93A7C69CC61DBBB /* Log.swift */,
 				F4BB1E5BC399549EAFAB8AA4 /* MasterClock.swift */,
 				39155B1940C4FF89C877BC98 /* MemoryFootprint.swift */,
+				F6D7446B2CCEB3D09C4174B8 /* MemoryTrim.swift */,
 			);
 			path = IceCore;
 			sourceTree = "<group>";
@@ -2106,6 +2112,7 @@
 				7F34862C1B69346669F9C214 /* Log.swift in Sources */,
 				1ED5DD95098E043F3AE2BF00 /* MasterClock.swift in Sources */,
 				DF5D390D6DE39064C3AB1F62 /* MemoryFootprint.swift in Sources */,
+				3EC9AAF40DEA30C297675E65 /* MemoryTrim.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -2150,6 +2157,7 @@
 				7B0DB8DE163953D11BF67D52 /* MediaKindTests.swift in Sources */,
 				C36A47C6596DB0E966C7A06B /* MediaTitleTests.swift in Sources */,
 				CB08E4DAC341ED3A89B1FF5E /* MemoryFootprintTests.swift in Sources */,
+				A4931CCCFC6FF6B8579B204E /* MemoryTrimTests.swift in Sources */,
 				535F25747596B696733065EB /* PhotoFileNameTests.swift in Sources */,
 				CC57A524B025648A0CF76AFB /* PhotoLibraryAuthorizationTests.swift in Sources */,
 				FDF8839AE95BB4EFA43C26E6 /* PhotoLibraryTargetStoreTests.swift in Sources */,

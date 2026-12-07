@@ -633,6 +633,10 @@ public final class CachedByteSource: ByteSource, ReadStatsProviding,
         (base as? MemoryPressureHandling)?.handleMemoryPressure()
     }
 
+    public func setMemoryBudgetReduced(_ reduced: Bool) {
+        (base as? MemoryPressureHandling)?.setMemoryBudgetReduced(reduced)
+    }
+
     public func bufferedBytes(from offset: Int64) -> Int64 {
         (base as? SeekCacheProviding)?.bufferedBytes(from: offset) ?? 0
     }

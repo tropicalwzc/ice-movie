@@ -375,6 +375,11 @@ public final class MediaReader: @unchecked Sendable {
         bridge?.handleMemoryPressure()
     }
 
+    /// 退后台/回前台切换省内存预算；只转发，不动 AVIO 窗口（见 AVIOBridge 注释）。
+    public func setMemoryBudgetReduced(_ reduced: Bool) {
+        bridge?.setMemoryBudgetReduced(reduced)
+    }
+
     public var ringResetCount: Int { bridge?.ringResetCount ?? 0 }
     public var seekCacheHits: Int { bridge?.seekCacheHits ?? 0 }
     public var seekCacheMisses: Int { bridge?.seekCacheMisses ?? 0 }

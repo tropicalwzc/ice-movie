@@ -82,6 +82,14 @@ final class AVIOBridge {
         (source as? MemoryPressureHandling)?.handleMemoryPressure()
     }
 
+    /// 退后台/回前台切换省内存预算。
+    ///
+    /// 只转发给底层字节源：本类的 `window` 由 FFmpeg 的读回调在播放泵线程上读写，
+    /// 这里从主线程清空会构成数据竞争，4MB 的窗口不值得冒这个风险。
+    func setMemoryBudgetReduced(_ reduced: Bool) {
+        (source as? MemoryPressureHandling)?.setMemoryBudgetReduced(reduced)
+    }
+
     var ringResetCount: Int {
         (source as? SeekCacheProviding)?.ringResetCount ?? 0
     }

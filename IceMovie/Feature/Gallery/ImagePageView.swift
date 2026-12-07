@@ -11,6 +11,8 @@ struct ImagePageView: View {
     let isCurrent: Bool
     let targetPixelSize: Int
     let memoryWarningToken: Int
+    let backgroundToken: Int
+    let foregroundToken: Int
     let rotation: Int
     let onModelReady: (ImagePageModel) -> Void
     @Binding var isZoomed: Bool
@@ -141,6 +143,21 @@ struct ImagePageView: View {
             if !isCurrent {
                 model?.releasePreview()
             }
+        }
+        .onChange(of: backgroundToken) { _, _ in
+            // 后台不区分当前页与非当前页：当前页的大图同样会撑爆后台预算。
+            stopMotion()
+            model?.releasePreview()
+        }
+        .onChange(of: foregroundToken) { _, _ in
+            // 只恢复当前页；相邻页回前台后仍是缩略图，由翻页时的 onChange 触发加载。
+            guard isCurrent, let model else { return }
+            model.loadCachedThumbnail()
+            model.loadFullImage(targetPixelSize: targetPixelSize)
+            model.prepareDisplayRotation(
+                quarterTurns: rotation,
+                targetPixelSize: targetPixelSize
+            )
         }
         .onDisappear {
             stopMotion()

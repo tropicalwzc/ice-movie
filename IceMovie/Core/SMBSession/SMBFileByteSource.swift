@@ -59,6 +59,8 @@ final class SMBFileByteSource: ByteSource, BufferMetricsProviding, NetworkSpeedP
     private var prefetchEnabled = false
     /// 收到内存警告后，本会话改用 64MB 前向窗口，避免压力解除前再次填满大环。
     private var memoryPressureLimited = false
+    /// 退后台期间临时降级；回到前台时用 `setMemoryBudgetReduced(false)` 恢复。
+    private var budgetReduced = false
     /// 音频/视频供给低于安全水位时暂停预读，避免预读和播放读抢 SMB 带宽。
     private var supplyLow = false
     private var speedSamples: [(time: Double, bytes: Int)] = []
@@ -136,21 +138,49 @@ final class SMBFileByteSource: ByteSource, BufferMetricsProviding, NetworkSpeedP
     func handleMemoryPressure() {
         let state = lock.withLock { () -> (task: Task<Void, Never>?, enabled: Bool, end: Int64) in
             memoryPressureLimited = true
-            prefetchGeneration += 1
-            let task = prefetchTask
-            prefetchTask = nil
-            prefetchActive = false
-            smallRanges.removeAll()
-            pinnedHeaderRanges.removeAll()
-            ring.reset()
-            updateRetentionLocked()
-            return (task, prefetchEnabled, max(readHead, playhead))
+            return trimCachesLocked()
         }
+        resumePrefetch(state)
+        diag("memory pressure cache reset")
+    }
+
+    /// 退后台时立即释放大环和辅助小读缓存，并把后续窗口临时降到 64MB；
+    /// 回到前台调用 `setMemoryBudgetReduced(false)` 恢复原预算。
+    func setMemoryBudgetReduced(_ reduced: Bool) {
+        let state = lock.withLock { () -> (task: Task<Void, Never>?, enabled: Bool, end: Int64) in
+            let changed = budgetReduced != reduced
+            budgetReduced = reduced
+            guard changed else { return (nil, false, -1) }
+            return reduced ? trimCachesLocked() : restoreBudgetLocked()
+        }
+        resumePrefetch(state)
+        diag("memory budget reduced=\(reduced)")
+    }
+
+    /// 清空大环与辅助小读缓存；调用方必须持有 `lock`。
+    private func trimCachesLocked() -> (task: Task<Void, Never>?, enabled: Bool, end: Int64) {
+        prefetchGeneration += 1
+        let task = prefetchTask
+        prefetchTask = nil
+        prefetchActive = false
+        smallRanges.removeAll()
+        pinnedHeaderRanges.removeAll()
+        ring.reset()
+        updateRetentionLocked()
+        return (task, prefetchEnabled, max(readHead, playhead))
+    }
+
+    /// 恢复原预算；调用方必须持有 `lock`。
+    private func restoreBudgetLocked() -> (task: Task<Void, Never>?, enabled: Bool, end: Int64) {
+        updateRetentionLocked()
+        return (nil, prefetchEnabled, max(readHead, playhead))
+    }
+
+    private func resumePrefetch(_ state: (task: Task<Void, Never>?, enabled: Bool, end: Int64)) {
         state.task?.cancel()
         if state.enabled, state.end >= 0 {
             schedulePrefetch(after: state.end)
         }
-        diag("memory pressure cache reset")
     }
 
     /// 取消准备中的容器读取。关闭句柄会让在途 pread 与排队读取尽快失败，
@@ -771,14 +801,17 @@ final class SMBFileByteSource: ByteSource, BufferMetricsProviding, NetworkSpeedP
 
     private func backBudgetLocked() -> Int64 {
         let normal = retainBackBytes > 0 ? retainBackBytes : Int64(chunkSize) * 8
-        return memoryPressureLimited ? min(normal, Int64(chunkSize) * 8) : normal
+        return isBudgetReducedLocked ? min(normal, Int64(chunkSize) * 8) : normal
     }
 
     private func forwardBudgetLocked() -> Int64 {
         let capacityBytes = Int64(ring.capacity) * Int64(chunkSize)
         let normal = max(Int64(chunkSize) * 8, capacityBytes - backBudgetLocked())
-        return memoryPressureLimited ? min(normal, 64 << 20) : normal
+        return isBudgetReducedLocked ? min(normal, 64 << 20) : normal
     }
+
+    /// 内存警告是永久降级，退后台是临时降级；两者都走同一档预算。
+    private var isBudgetReducedLocked: Bool { memoryPressureLimited || budgetReduced }
 
     private func updateRetentionLocked() {
         windowStart = max(0, playhead - backBudgetLocked())

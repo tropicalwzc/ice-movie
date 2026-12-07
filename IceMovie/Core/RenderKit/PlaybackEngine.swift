@@ -206,6 +206,9 @@ public final class PlaybackEngine: @unchecked Sendable {
     private var pendingSubtitleCollector: SubtitleCollectorRequest?
     private var audioObservers: [NSObjectProtocol] = []
     private var resumeAfterInterruption = false
+    /// 退后台期间暂停视频管线：画面不可见，继续解 4K 帧只会白占内存。
+    /// 音频照常供给，回前台时通过一次原位 seek 重新建立关键帧。
+    private var videoSuspendedForBackground = false
 
     public init(reader: MediaReader) throws {
         let clock = MasterClock()
@@ -306,18 +309,22 @@ public final class PlaybackEngine: @unchecked Sendable {
         let endedSnapshot = ended
         condition.unlock()
         guard wantsPlaySnapshot, !clock.isPlaying, !stoppedSnapshot else { return }
+        let videoSuspended = lock.withLock { videoSuspendedForBackground }
         if output != nil {
             guard endedSnapshot || output?.bufferedAhead ?? 0 >= effectiveAudioPrerollSeconds else {
                 return
             }
             // 显示层尚未绑定时不能等视频水位，否则无头播放/测试永远起不来；
             // 正常 App 里图层会在覆盖层出现后立即绑定并补发缓存帧。
-            if let videoRenderer, videoRenderer.isBound {
+            // 退后台期间视频包被丢弃，视频水位永远不会到，只能按音频判断。
+            if let videoRenderer, videoRenderer.isBound, !videoSuspended {
                 guard endedSnapshot || videoRenderer.bufferedAhead >= effectiveVideoPrerollSeconds else {
                     return
                 }
             }
         } else if let videoRenderer {
+            // 纯视频在后台没有可出声的内容：不起播，等回前台再恢复。
+            guard !videoSuspended else { return }
             if videoRenderer.isBound {
                 guard endedSnapshot || videoRenderer.bufferedAhead >= effectiveVideoPrerollSeconds else {
                     return
@@ -584,6 +591,63 @@ public final class PlaybackEngine: @unchecked Sendable {
                 Log.notice(.render, "内存警告：已收缩播放缓存")
             }
         )
+        // 退后台是系统唯一不会给内存警告、却可能直接 jetsam 的时刻：
+        // 后台音频让进程继续存活，512MB 预读环 + 视频解码队列会一直占着。
+        audioObservers.append(
+            center.addObserver(
+                forName: .iceMemoryTrim,
+                object: nil,
+                queue: .main
+            ) { [weak self] notification in
+                // 内存警告已由上面的专用观察者处理，这里只接退后台。
+                guard MemoryTrim.reason(from: notification) == .didEnterBackground else { return }
+                self?.handleDidEnterBackground()
+            }
+        )
+        audioObservers.append(
+            center.addObserver(
+                forName: UIApplication.willEnterForegroundNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                self?.handleWillEnterForeground()
+            }
+        )
+    }
+
+    /// 退后台：立刻放掉播放链路上所有大块内存，并把视频管线切成纯音频。
+    private func handleDidEnterBackground() {
+        lock.withLock { videoSuspendedForBackground = true }
+        reader.setMemoryBudgetReduced(true)
+        videoPipeline?.flush()
+        videoRenderer?.handleMemoryPressure()
+        condition.lock()
+        condition.broadcast()
+        condition.unlock()
+        Log.notice(
+            .render,
+            "退后台：播放缓存已收缩，视频管线降级为纯音频 "
+                + "内存=\(String(format: "%.0f", MemoryFootprint.currentMB))MB"
+        )
+    }
+
+    /// 回前台：恢复原预算与视频管线。原位 seek 复用既有恢复路径，
+    /// 让显示层从关键帧重新开始，不自己造新的重建逻辑。
+    private func handleWillEnterForeground() {
+        let wasSuspended = lock.withLock { () -> Bool in
+            let previous = videoSuspendedForBackground
+            videoSuspendedForBackground = false
+            return previous
+        }
+        reader.setMemoryBudgetReduced(false)
+        guard wasSuspended, videoRenderer != nil else { return }
+        condition.lock()
+        let endedNow = ended
+        condition.unlock()
+        // 已播完时不做原位 seek：否则会把 ended 重新置回 false，尾部被再播一遍。
+        guard !endedNow else { return }
+        Log.notice(.render, "回前台：恢复视频管线 位置=\(fmt(clock.currentTime))s")
+        seek(to: clock.currentTime)
     }
 
     private func handleAudioInterruption(_ notification: Notification) {
@@ -1013,7 +1077,9 @@ public final class PlaybackEngine: @unchecked Sendable {
                 decodeAudio(packet)
             } else if index == videoStreamIndex {
                 recordPacketPosition(packet, timeBase: videoTimeBase, audio: false)
-                if let videoPipeline {
+                if lock.withLock({ videoSuspendedForBackground }) {
+                    // 退后台期间直接丢弃视频包：不封装、不解码、不进 96MB 队列。
+                } else if let videoPipeline {
                     videoPipeline.enqueue(packet)
                     packetTransferred = true
                 } else {
@@ -1027,6 +1093,11 @@ public final class PlaybackEngine: @unchecked Sendable {
     }
 
     private func isAheadEnough() -> Bool {
+        // 退后台只供音频：视频水位不参与限速，否则泵会为了追一个永远到不了的
+        // 视频水位把整个文件读进来。
+        if lock.withLock({ videoSuspendedForBackground }) {
+            return Self.isReadAheadEnough(audioAhead: output?.bufferedAhead, videoAhead: nil)
+        }
         // 显示层尚未绑定时视频水位来自待发缓存；先垫到起播量就停止读包，
         // 否则缓存帧上限会让视频水位永远达不到 8 秒，播放泵会把整个文件读进来。
         if let videoRenderer, !videoRenderer.isBound {

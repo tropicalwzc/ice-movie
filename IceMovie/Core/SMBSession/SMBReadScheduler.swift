@@ -64,7 +64,13 @@ public final class SMBReadScheduler: @unchecked Sendable {
     private var nextID: UInt64 = 0
     private var workerRunning = false
     private var runningID: UInt64?
+    private var runningOwnerID: UUID?
     private var runningTimedOutID: UInt64?
+    /// 已取消的 owner：取消之后才到 `submit` 的迟到读取直接拒绝，避免又对
+    /// 正在关闭的句柄发起新的 `pread`。
+    private var cancelledOwners: Set<UUID> = []
+    /// `waitUntilIdle(owner:)` 的等待者；只有当前运行任务真正退出后才 resume。
+    private var idleWaiters: [(owner: UUID, continuation: CheckedContinuation<Void, Never>)] = []
     private var stopped = false
     private var limitBytesPerSecond = 0
     private let label: String
@@ -101,6 +107,11 @@ public final class SMBReadScheduler: @unchecked Sendable {
     ) async throws -> Data {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data, Error>) in
             condition.lock()
+            if let owner, cancelledOwners.contains(owner) {
+                condition.unlock()
+                continuation.resume(throwing: SMBReadError.cancelled)
+                return
+            }
             guard !stopped else {
                 condition.unlock()
                 continuation.resume(throwing: SMBReadError.disconnected)
@@ -136,6 +147,9 @@ public final class SMBReadScheduler: @unchecked Sendable {
     /// 若当前任务正在限速等待，worker 也会被唤醒并继续下一条请求。
     public func cancel(owner: UUID, error: SMBReadError = .cancelled) {
         condition.lock()
+        // 记下已取消的 owner：在取消判定之前已经通过 closed 检查、还没 submit 的
+        // 读取任务也会被拒绝，不会在调用方等待 handle 关闭时又提交新的 pread。
+        cancelledOwners.insert(owner)
         let ids = jobs.compactMap { id, job in job.owner == owner ? id : nil }
         guard !ids.isEmpty else {
             condition.unlock()
@@ -157,6 +171,11 @@ public final class SMBReadScheduler: @unchecked Sendable {
     public func cancelAll(error: SMBReadError = .disconnected) {
         condition.lock()
         let all = jobs
+        for job in all.values {
+            if let owner = job.owner {
+                cancelledOwners.insert(owner)
+            }
+        }
         jobs.removeAll()
         pending.removeAll()
         condition.broadcast()
@@ -167,6 +186,24 @@ public final class SMBReadScheduler: @unchecked Sendable {
         }
         if !all.isEmpty {
             Log.notice(.smb, "读调度终止挂起请求 数量=\(all.count) 原因=\(error.localizedDescription)")
+        }
+    }
+
+    /// 等当前正在执行的底层读取（若属于该 owner）真正退出后返回。
+    ///
+    /// `cancel(owner:)` 会立即 resume 调用方以便播放泵快速退出，但同步 `pread`
+    /// 仍在 worker 线程上执行；关闭句柄 / 释放 context 之前必须先等这里返回，
+    /// 否则会与仍在运行的 `pread` 争用已被释放的 `smb2fh`。
+    public func waitUntilIdle(owner: UUID) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            condition.lock()
+            if runningID == nil || runningOwnerID != owner {
+                condition.unlock()
+                continuation.resume()
+                return
+            }
+            idleWaiters.append((owner, continuation))
+            condition.unlock()
         }
     }
 
@@ -200,6 +237,7 @@ public final class SMBReadScheduler: @unchecked Sendable {
             }
             let limit = limitBytesPerSecond
             runningID = id
+            runningOwnerID = job.owner
             condition.unlock()
 
             let startedAt = Date()
@@ -213,8 +251,14 @@ public final class SMBReadScheduler: @unchecked Sendable {
             condition.lock()
             let timedOut = runningTimedOutID == id
             runningID = nil
+            runningOwnerID = nil
             runningTimedOutID = nil
+            let idle = idleWaiters.filter { $0.owner == job.owner }
+            idleWaiters.removeAll { $0.owner == job.owner }
             condition.unlock()
+            for waiter in idle {
+                waiter.continuation.resume()
+            }
 
             // 带宽验收用：按单次读取大小折算应耗时间，超出部分补足。
             // 已超时的任务直接交付，不再增加无意义的限速等待。
@@ -297,12 +341,22 @@ public final class SMBReadScheduler: @unchecked Sendable {
         condition.lock()
         stopped = true
         let all = jobs
+        for job in all.values {
+            if let owner = job.owner {
+                cancelledOwners.insert(owner)
+            }
+        }
         jobs.removeAll()
         pending.removeAll()
+        let waiters = idleWaiters
+        idleWaiters.removeAll()
         condition.broadcast()
         condition.unlock()
         for job in all.values {
             job.continuation.resume(throwing: SMBReadError.cancelled)
+        }
+        for waiter in waiters {
+            waiter.continuation.resume()
         }
     }
 

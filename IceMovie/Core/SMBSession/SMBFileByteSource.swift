@@ -9,9 +9,17 @@ struct SMBHandleBox: @unchecked Sendable {
 /// 重开文件句柄的闭包。会话重连后用它恢复读取。
 struct SMBHandleProvider: @unchecked Sendable {
     let open: () async throws -> SMBHandleBox
+    /// 当前句柄是否仍属于活动会话的客户端。重连 / 切换共享会替换客户端并释放
+    /// 旧上下文及其中全部句柄，旧句柄不能再用。传入待检查的句柄（而不是创建
+    /// 数据源时的原始客户端），这样重开后新句柄会被判定为有效。
+    let isCurrent: ((SMBHandleBox) async -> Bool)?
 
-    init(open: @escaping () async throws -> SMBHandleBox) {
+    init(
+        open: @escaping () async throws -> SMBHandleBox,
+        isCurrent: ((SMBHandleBox) async -> Bool)? = nil
+    ) {
         self.open = open
+        self.isCurrent = isCurrent
     }
 }
 
@@ -201,11 +209,28 @@ final class SMBFileByteSource: ByteSource, BufferMetricsProviding, NetworkSpeedP
         state.task?.cancel()
         ring.reset()
         if let handle = state.handle {
+            let scheduler = self.scheduler
+            let owner = readOwnerID
             Task.detached(priority: .userInitiated) {
+                // 取消只提前 resume 调用方；worker 线程可能仍在执行同步 pread。
+                // 必须等它真正退出后再 close，否则 smb2_close 会释放 pread 正在用的
+                // smb2fh（以及新旧读取共用 libsmb2 上下文的竞态）。
+                await scheduler.waitUntilIdle(owner: owner)
                 handle.close()
             }
         }
         diag("reads cancel")
+    }
+
+    /// 重连后旧客户端上下文里的句柄已随旧上下文释放；发现句柄过期先重开，不拿旧句柄读。
+    private func refreshedBox(_ box: SMBHandleBox) async throws -> SMBHandleBox {
+        guard let reopen, let isCurrent = reopen.isCurrent else { return box }
+        if await isCurrent(box) { return box }
+        if lock.withLock({ closed }) { throw ByteSourceError.closed }
+        let newBox = try await reopen.open()
+        if lock.withLock({ closed }) { throw ByteSourceError.closed }
+        lock.withLock { handle = newBox.handle }
+        return newBox
     }
 
     func setSupply(audioAhead: Double, videoAhead: Double) {
@@ -399,6 +424,7 @@ final class SMBFileByteSource: ByteSource, BufferMetricsProviding, NetworkSpeedP
             guard want > 0 else { break }
 
             do {
+                box = try await refreshedBox(box)
                 let part = try await submitRead(
                     box: box,
                     start: offset,
@@ -455,6 +481,7 @@ final class SMBFileByteSource: ByteSource, BufferMetricsProviding, NetworkSpeedP
             }
             guard want > 0 else { break }
             do {
+                box = try await refreshedBox(box)
                 let part = try await submitRead(
                     box: box,
                     start: cursor,
@@ -485,6 +512,7 @@ final class SMBFileByteSource: ByteSource, BufferMetricsProviding, NetworkSpeedP
                         try? await Task.sleep(for: .milliseconds(delay))
                     }
                     if Task.isCancelled { throw CancellationError() }
+                    if lock.withLock({ closed }) { throw error }
                     do {
                         let newBox = try await reopen.open()
                         if lock.withLock({ closed }) { throw error }

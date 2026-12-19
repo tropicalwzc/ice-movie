@@ -52,15 +52,31 @@ public final class PictureInPictureCoordinator: NSObject {
         }
         controller = nil
         layer = nil
+        engine?.setPictureInPictureActive(false)
+        engine?.setPictureInPictureArmed(false)
     }
 
-    /// 设置页开关：默认关闭；关闭时停止正在进行的画中画并禁止自动进入。
+    /// 设置页开关：默认关闭；关闭时停止正在进行的画中画并**销毁控制器**。
+    ///
+    /// 不能只把 `canStartPictureInPictureAutomaticallyFromInline` 置 false：
+    /// 只要 `AVPictureInPictureController` 仍挂在播放中的 `AVSampleBufferDisplayLayer` 上，
+    /// 退后台时系统仍会自动拉起画中画（真机实测：开关=关、自动进入=否，
+    /// 退后台仍出现 `SBPIPContainerViewController` / “画中画已开始”）。
+    /// 因此关闭时必须把控制器从显示层上摘掉；开启时再按需重建。
     public func setEnabled(_ enabled: Bool) {
         isEnabled = enabled
-        createControllerIfNeeded()
-        controller?.canStartPictureInPictureAutomaticallyFromInline = enabled
-        if !enabled, controller?.isPictureInPictureActive == true {
-            controller?.stopPictureInPicture()
+        if enabled {
+            createControllerIfNeeded()
+            controller?.canStartPictureInPictureAutomaticallyFromInline = true
+            engine?.setPictureInPictureArmed(controller != nil)
+        } else {
+            if controller?.isPictureInPictureActive == true {
+                controller?.stopPictureInPicture()
+            }
+            controller?.delegate = nil
+            controller = nil
+            engine?.setPictureInPictureActive(false)
+            engine?.setPictureInPictureArmed(false)
         }
         Log.info(.render, "画中画开关=\(enabled ? "开" : "关")")
     }
@@ -94,16 +110,17 @@ public final class PictureInPictureCoordinator: NSObject {
     }
 
     private func createControllerIfNeeded() {
-        guard controller == nil, isSupported, let layer else { return }
+        guard isEnabled, controller == nil, isSupported, let layer else { return }
         let source = AVPictureInPictureController.ContentSource(
             sampleBufferDisplayLayer: layer,
             playbackDelegate: self
         )
         let created = AVPictureInPictureController(contentSource: source)
         created.delegate = self
-        created.canStartPictureInPictureAutomaticallyFromInline = isEnabled
+        created.canStartPictureInPictureAutomaticallyFromInline = true
         controller = created
-        Log.info(.render, "画中画控制器已创建 自动进入=\(isEnabled ? "是" : "否")")
+        engine?.setPictureInPictureArmed(true)
+        Log.info(.render, "画中画控制器已创建 自动进入=是")
     }
 }
 
@@ -193,6 +210,7 @@ extension PictureInPictureCoordinator: AVPictureInPictureControllerDelegate {
     ) {
         runOnMain {
             self.isActive = true
+            self.engine?.setPictureInPictureActive(true)
             self.onStateChange?(true)
             Log.info(.render, "画中画已开始")
         }
@@ -206,6 +224,7 @@ extension PictureInPictureCoordinator: AVPictureInPictureControllerDelegate {
         runOnMain {
             self.lastError = detail
             self.isActive = false
+            self.engine?.setPictureInPictureActive(false)
             self.onStateChange?(false)
             Log.error(.render, "画中画启动失败：\(detail)")
         }
@@ -222,6 +241,7 @@ extension PictureInPictureCoordinator: AVPictureInPictureControllerDelegate {
     ) {
         runOnMain {
             self.isActive = false
+            self.engine?.setPictureInPictureActive(false)
             self.onStateChange?(false)
             Log.info(.render, "画中画已停止")
         }

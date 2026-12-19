@@ -3,6 +3,7 @@ import Foundation
 import IceCore
 import MediaLibraryKit
 import SMBSession
+import Synchronization
 import ThumbnailKit
 
 /// 媒体库数据源：目录列举、缩略图字节源与播放字节源共用同一条会话。
@@ -121,7 +122,13 @@ extension LibrarySource {
 actor SMBLibrarySource: LibrarySource {
     private let client: SMBClient
     private let hostNameValue: String
-    nonisolated(unsafe) private var shareNameValue: String
+    /// 非隔离读取（`shareName` 会用于非隔离的缓存键/日志），写入只在 actor 内；
+    /// 用 Mutex 而不是 `nonisolated(unsafe) String`，避免读写跨线程竞争 ARC/缓冲区。
+    nonisolated private let shareNameBox: Mutex<String>
+    private var shareNameValue: String {
+        get { shareNameBox.withLock { $0 } }
+        set { shareNameBox.withLock { $0 = newValue } }
+    }
     private let credentials: Credentials?
     private var connected: Bool
     /// 最近一次浏览目录的原始条目；字幕扫描直接复用，避免再走一次 SMB 枚举。
@@ -138,7 +145,7 @@ actor SMBLibrarySource: LibrarySource {
     }
 
     nonisolated var hostName: String { hostNameValue }
-    nonisolated var shareName: String { shareNameValue }
+    nonisolated var shareName: String { shareNameBox.withLock { $0 } }
     nonisolated let thumbnailSidecar: (any ThumbnailSidecarProviding)?
 
     init(
@@ -150,7 +157,7 @@ actor SMBLibrarySource: LibrarySource {
     ) {
         self.client = client
         self.hostNameValue = host
-        self.shareNameValue = share
+        self.shareNameBox = Mutex(share)
         if let user, let password {
             // 连接页已经建立的会话也要保留凭据，搜索时才能临时连接其他共享。
             self.credentials = Credentials(
@@ -173,7 +180,7 @@ actor SMBLibrarySource: LibrarySource {
         )
         self.client = client
         self.hostNameValue = host
-        self.shareNameValue = share
+        self.shareNameBox = Mutex(share)
         self.credentials = Credentials(host: host, user: user, password: password, share: share)
         self.connected = false
         self.thumbnailSidecar = SMBThumbnailSidecar(client: client)

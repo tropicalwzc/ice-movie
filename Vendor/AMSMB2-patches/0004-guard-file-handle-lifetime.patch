@@ -1,0 +1,192 @@
+diff --git a/AMSMB2/Context.swift b/AMSMB2/Context.swift
+--- a/AMSMB2/Context.swift
++++ b/AMSMB2/Context.swift
+@@ -14,8 +14,25 @@
+ final class SMB2Client: CustomDebugStringConvertible, CustomReflectable, @unchecked Sendable {
+     var context: UnsafeMutablePointer<smb2_context>?
+     private var _context_lock = NSRecursiveLock()
++    /// 句柄代次：断开 / 销毁上下文前递增，让旧的 `SMB2FileHandle` 立即失效，
++    /// 避免重连后继续对已被 `smb2_free_all_fhs` / `smb2_destroy_context` 释放的
++    /// `smb2fh` 调用 `smb2_pread_async` / `smb2_close_async`（UAF）。
++    private var _handleGeneration: UInt64 = 0
+     var timeout: TimeInterval
++
++    var handleGeneration: UInt64 {
++        _context_lock.lock()
++        defer {
++            _context_lock.unlock()
++        }
++        return _handleGeneration
++    }
+ 
++    /// 调用方必须已持有 `_context_lock`（`withThreadSafeContext` / `async_await` 内）。
++    func invalidateFileHandlesLocked() {
++        _handleGeneration &+= 1
++    }
++
+     init(timeout: TimeInterval) throws {
+         self.context = try smb2_init_context().unwrap()
+         self.timeout = timeout
+@@ -209,6 +226,7 @@
+     func service(revents: Int32) throws {
+         let result = smb2_service(context, revents)
+         if result < 0 {
++            invalidateFileHandlesLocked()
+             smb2_destroy_context(context)
+             context = nil
+             try POSIXError.throwIfError(result, description: error)
+@@ -238,6 +256,7 @@
+ 
+     func disconnect() throws {
+         try async_await { context, cbPtr -> Int32 in
++            self.invalidateFileHandlesLocked()
+             smb2_free_all_dirs(context)
+             smb2_free_all_fhs(context)
+             return smb2_disconnect_share_async(context, SMB2Client.generic_handler, cbPtr)
+@@ -384,6 +403,7 @@
+     private func abandonConnection() {
+         guard let context else { return }
+         self.context = nil
++        invalidateFileHandlesLocked()
+         smb2_destroy_context(context)
+     }
+ 
+diff --git a/AMSMB2/FileHandle.swift b/AMSMB2/FileHandle.swift
+--- a/AMSMB2/FileHandle.swift
++++ b/AMSMB2/FileHandle.swift
+@@ -20,7 +20,33 @@
+ final class SMB2FileHandle: @unchecked Sendable {
+     private var client: SMB2Client
+     private var handle: smb2fh?
++    /// 创建句柄时的客户端句柄代次；与 `client.handleGeneration` 不一致说明底层
++    /// `smb2fh` 已被断开 / 销毁上下文释放，不能再使用。
++    private let generation: UInt64
+ 
++    /// 句柄是否属于指定客户端；重连替换客户端后旧句柄返回 false。
++    func isOn(_ client: SMB2Client) -> Bool {
++        self.client === client
++    }
++
++    /// 在客户端上下文锁内校验并取用当前句柄。
++    ///
++    /// 保证 `handle` 指针的读取、失效判断与实际 libsmb2 调用互斥（`close()` 与
++    /// `disconnect()` 都会在持有该锁时释放 `smb2fh`）；同时断线 / 重连后旧句柄
++    /// 会在这里失效并抛 `ENOTCONN`，而不是对已释放内存调用 libsmb2。
++    private func withValidHandle<R>(
++        _ body: (UnsafeMutablePointer<smb2_context>, smb2fh) throws -> R
++    ) throws -> R {
++        try client.withThreadSafeContext { context in
++            guard let handle else { throw POSIXError(.EBADF) }
++            guard client.handleGeneration == generation else {
++                self.handle = nil
++                throw POSIXError(.ENOTCONN)
++            }
++            return try body(context, handle)
++        }
++    }
++
+     convenience init(forReadingAtPath path: String, on client: SMB2Client) throws {
+         try self.init(path, flags: O_RDONLY, on: client)
+     }
+@@ -93,6 +119,7 @@
+ 
+     init(fileDescriptor: smb2_file_id, on client: SMB2Client) throws {
+         self.client = client
++        self.generation = client.handleGeneration
+         var fileDescriptor = fileDescriptor
+         self.handle = smb2_fh_from_file_id(client.context, &fileDescriptor)
+     }
+@@ -112,16 +139,16 @@
+             }
+         }
+         self.client = client
++        self.generation = client.handleGeneration
+         self.handle = handle
+     }
+ 
+     deinit {
+-        do {
+-            let handle = try self.handle.unwrap()
++        _ = try? withValidHandle { _, handle in
+             try client.async_await { context, cbPtr -> Int32 in
+                 smb2_close_async(context, handle, SMB2Client.generic_handler, cbPtr)
+             }
+-        } catch {}
++        }
+     }
+ 
+     var fileId: UUID {
+@@ -129,20 +156,22 @@
+     }
+ 
+     func close() {
+-        guard let handle = handle else { return }
+-        self.handle = nil
+         _ = try? client.withThreadSafeContext { context in
++            guard let handle else { return }
++            self.handle = nil
++            guard client.handleGeneration == generation else { return }
+             smb2_close(context, handle)
+         }
+     }
+ 
+     func fstat() throws -> smb2_stat_64 {
+-        let handle = try handle.unwrap()
+-        var st = smb2_stat_64()
+-        try client.async_await { context, cbPtr -> Int32 in
+-            smb2_fstat_async(context, handle, &st, SMB2Client.generic_handler, cbPtr)
++        try withValidHandle { _, handle in
++            var st = smb2_stat_64()
++            try client.async_await { context, cbPtr -> Int32 in
++                smb2_fstat_async(context, handle, &st, SMB2Client.generic_handler, cbPtr)
++            }
++            return st
+         }
+-        return st
+     }
+     
+     func setInfo<T>(_ value: T, type: InfoType = .file, infoClass: InfoClass) throws {
+@@ -212,14 +241,15 @@
+             length <= UInt32.max, "Length bigger than UInt32.max can't be handled by libsmb2."
+         )
+ 
+-        let handle = try handle.unwrap()
+         let count = length > 0 ? length : optimizedReadSize
+         var buffer = Data(repeating: 0, count: count)
+         let result = try buffer.withUnsafeMutableBytes { buffer in
+-            try client.async_await { context, cbPtr -> Int32 in
+-                smb2_read_async(
+-                    context, handle, buffer.baseAddress, .init(buffer.count), SMB2Client.generic_handler, cbPtr
+-                )
++            try withValidHandle { _, handle in
++                try client.async_await { context, cbPtr -> Int32 in
++                    smb2_read_async(
++                        context, handle, buffer.baseAddress, .init(buffer.count), SMB2Client.generic_handler, cbPtr
++                    )
++                }
+             }
+         }
+         return Data(buffer.prefix(Int(result)))
+@@ -230,15 +260,16 @@
+             length <= UInt32.max, "Length bigger than UInt32.max can't be handled by libsmb2."
+         )
+ 
+-        let handle = try handle.unwrap()
+         let count = length > 0 ? length : optimizedReadSize
+         var buffer = Data(repeating: 0, count: count)
+         let result = try buffer.withUnsafeMutableBytes { buffer in
+-            try client.async_await { context, cbPtr -> Int32 in
+-                smb2_pread_async(
+-                    context, handle, buffer.baseAddress, .init(buffer.count), offset, SMB2Client.generic_handler,
+-                    cbPtr
+-                )
++            try withValidHandle { _, handle in
++                try client.async_await { context, cbPtr -> Int32 in
++                    smb2_pread_async(
++                        context, handle, buffer.baseAddress, .init(buffer.count), offset,
++                        SMB2Client.generic_handler, cbPtr
++                    )
++                }
+             }
+         }
+         return buffer.prefix(Int(result))

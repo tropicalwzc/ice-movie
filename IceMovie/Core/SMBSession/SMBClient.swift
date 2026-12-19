@@ -504,6 +504,12 @@ public actor SMBClient {
         }
     }
 
+    /// 指定句柄是否仍绑定在当前安装的会话客户端上；重连 / 切换共享后旧句柄失效。
+    private func isCurrentHandle(_ handle: SMB2FileHandle) -> Bool {
+        guard let client = manager?.client else { return false }
+        return handle.isOn(client)
+    }
+
     private func isCurrentSession(_ session: SessionCredentials, generation: Int) -> Bool {
         connectGeneration == generation && self.session == session
     }
@@ -1057,10 +1063,16 @@ public actor SMBClient {
         do {
             let handle = try SMB2FileHandle(forReadingAtPath: path, on: client)
             let size = (try? handle.fstat().smb2_size).map(Int64.init)
-            let reopen = SMBHandleProvider { [weak self] in
-                guard let self else { throw SMBConnectionError.notConnected }
-                return try await self.reopenHandle(path: path)
-            }
+            let reopen = SMBHandleProvider(
+                open: { [weak self] in
+                    guard let self else { throw SMBConnectionError.notConnected }
+                    return try await self.reopenHandle(path: path)
+                },
+                isCurrent: { [weak self] box in
+                    guard let self else { return false }
+                    return await self.isCurrentHandle(box.handle)
+                }
+            )
             Log.info(
                 .smb,
                 "已打开文件 \(Log.shortPath(path)) 大小=\(size ?? -1) 优先级=\(priority.label)"

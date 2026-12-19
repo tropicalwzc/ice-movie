@@ -181,6 +181,9 @@ final class AVIOBridge {
         if let error = fillWindowIfNeeded(requested: size) { return error }
 
         let offsetInWindow = Int(position - windowStart)
+        // 回退 seek 到窗口起点之前、且新位置读取为空（EOF）时 offsetInWindow 为负；
+        // 从 base 指针之前 memcpy 属于越界读，按 EOF 处理。
+        guard offsetInWindow >= 0, offsetInWindow < window.count else { return ffmpeg_eof }
         let available = window.count - offsetInWindow
         guard available > 0 else { return ffmpeg_eof }
 

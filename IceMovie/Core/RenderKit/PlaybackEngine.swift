@@ -209,6 +209,14 @@ public final class PlaybackEngine: @unchecked Sendable {
     /// 退后台期间暂停视频管线：画面不可见，继续解 4K 帧只会白占内存。
     /// 音频照常供给，回前台时通过一次原位 seek 重新建立关键帧。
     private var videoSuspendedForBackground = false
+    /// 画中画开关开启且控制器已绑到显示层：退后台后系统会自动拉起画中画。
+    private var pictureInPictureArmed = false
+    /// 画中画浮窗当前正在显示。
+    private var pictureInPictureActive = false
+    /// 进程处于后台（收到退后台通知到回前台之间）。
+    private var inBackground = false
+    /// 画中画刚开启时系统拉起需要一点时间：退后台先宽限再决定是否降级视频管线。
+    private var pendingBackgroundSuspend: DispatchWorkItem?
 
     public init(reader: MediaReader) throws {
         let clock = MasterClock()
@@ -519,6 +527,12 @@ public final class PlaybackEngine: @unchecked Sendable {
     }
 
     public func stop() {
+        let pendingSuspend = lock.withLock { () -> DispatchWorkItem? in
+            let item = pendingBackgroundSuspend
+            pendingBackgroundSuspend = nil
+            return item
+        }
+        pendingSuspend?.cancel()
         condition.lock()
         stopped = true
         wantsPlay = false
@@ -540,6 +554,9 @@ public final class PlaybackEngine: @unchecked Sendable {
             subtitleDecoder = nil
             onSubtitleEvents = nil
             seekObserver = nil
+            inBackground = false
+            pictureInPictureActive = false
+            pictureInPictureArmed = false
         }
         for observer in audioObservers {
             NotificationCenter.default.removeObserver(observer)
@@ -615,18 +632,168 @@ public final class PlaybackEngine: @unchecked Sendable {
         )
     }
 
-    /// 退后台：立刻放掉播放链路上所有大块内存，并把视频管线切成纯音频。
-    private func handleDidEnterBackground() {
-        lock.withLock { videoSuspendedForBackground = true }
-        reader.setMemoryBudgetReduced(true)
+    /// `PictureInPictureCoordinator` 设置开关 / 绑定或拆除显示层时更新：
+    /// 仅当画中画已开启且控制器真正挂在显示层上时才可能被系统自动拉起。
+    public func setPictureInPictureArmed(_ armed: Bool) {
+        var cancel: DispatchWorkItem?
+        var suspendNow = false
+        lock.withLock {
+            pictureInPictureArmed = armed
+            if armed {
+                cancel = pendingBackgroundSuspend
+                pendingBackgroundSuspend = nil
+            } else if inBackground, !pictureInPictureActive, !videoSuspendedForBackground {
+                pendingBackgroundSuspend?.cancel()
+                pendingBackgroundSuspend = nil
+                videoSuspendedForBackground = true
+                suspendNow = true
+            }
+        }
+        cancel?.cancel()
+        guard suspendNow else { return }
         videoPipeline?.flush()
-        videoRenderer?.handleMemoryPressure()
+        broadcastPumpCondition()
+        Log.notice(
+            .render,
+            "画中画已关闭且处于后台：视频管线降级为纯音频 "
+                + "内存=\(String(format: "%.0f", MemoryFootprint.currentMB))MB"
+        )
+    }
+
+    /// 画中画浮窗开始 / 停止时更新。
+    ///
+    /// - 开始：取消退后台的宽限降级；若宽限期已过、视频管线已降级，则恢复并
+    ///   原位 seek（之前丢弃的视频包需要从关键帧重新解）。
+    /// - 停止：用户可能在后台直接关掉画中画浮窗，此时才降级视频管线。
+    public func setPictureInPictureActive(_ active: Bool) {
+        var cancel: DispatchWorkItem?
+        var resumeVideo = false
+        var suspendVideo = false
+        lock.withLock {
+            pictureInPictureActive = active
+            if active {
+                cancel = pendingBackgroundSuspend
+                pendingBackgroundSuspend = nil
+                if inBackground, videoSuspendedForBackground {
+                    videoSuspendedForBackground = false
+                    resumeVideo = true
+                }
+            } else if inBackground, !videoSuspendedForBackground {
+                pendingBackgroundSuspend?.cancel()
+                pendingBackgroundSuspend = nil
+                videoSuspendedForBackground = true
+                suspendVideo = true
+            }
+        }
+        cancel?.cancel()
+        if resumeVideo {
+            videoPipeline?.flush()
+            broadcastPumpCondition()
+            Log.notice(.render, "画中画开始：恢复后台视频管线 位置=\(fmt(clock.currentTime))s")
+            _ = seek(to: clock.currentTime)
+        } else if suspendVideo {
+            videoPipeline?.flush()
+            broadcastPumpCondition()
+            Log.notice(
+                .render,
+                "画中画结束且仍在后台：视频管线降级为纯音频 "
+                    + "内存=\(String(format: "%.0f", MemoryFootprint.currentMB))MB"
+            )
+        }
+    }
+
+    private func broadcastPumpCondition() {
         condition.lock()
         condition.broadcast()
         condition.unlock()
+    }
+
+    /// 退后台：立刻放掉播放链路上所有大块内存。
+    ///
+    /// 没有画中画时把视频管线切成纯音频；画中画已启用时先宽限约 1.5 秒等系统
+    /// 拉起浮窗（真机日志里“画中画已开始”与退后台通知同秒到达），确认拉起
+    /// 则整个后台期间保持视频解码与送帧，否则再降级，避免画中画窗口冻住。
+    private func handleDidEnterBackground() {
+        enum Action {
+            case suspendNow
+            case deferSuspend(DispatchWorkItem)
+            case keepForPictureInPicture
+            case alreadySuspended
+        }
+
+        let action: Action = lock.withLock {
+            inBackground = true
+            if videoSuspendedForBackground {
+                return .alreadySuspended
+            }
+            if pictureInPictureActive {
+                return .keepForPictureInPicture
+            }
+            if pictureInPictureArmed {
+                let item = DispatchWorkItem { [weak self] in
+                    self?.completeDeferredBackgroundSuspend()
+                }
+                pendingBackgroundSuspend?.cancel()
+                pendingBackgroundSuspend = item
+                return .deferSuspend(item)
+            }
+            videoSuspendedForBackground = true
+            return .suspendNow
+        }
+
+        reader.setMemoryBudgetReduced(true)
+        videoRenderer?.handleMemoryPressure()
+
+        switch action {
+        case .suspendNow:
+            videoPipeline?.flush()
+            broadcastPumpCondition()
+            Log.notice(
+                .render,
+                "退后台：播放缓存已收缩，视频管线降级为纯音频 "
+                    + "内存=\(String(format: "%.0f", MemoryFootprint.currentMB))MB"
+            )
+        case .deferSuspend(let item):
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: item)
+            broadcastPumpCondition()
+            Log.notice(
+                .render,
+                "退后台：播放缓存已收缩，等待画中画拉起再决定是否降级视频管线 "
+                    + "内存=\(String(format: "%.0f", MemoryFootprint.currentMB))MB"
+            )
+        case .keepForPictureInPicture:
+            broadcastPumpCondition()
+            Log.notice(
+                .render,
+                "退后台：画中画活动，保持视频管线 "
+                    + "内存=\(String(format: "%.0f", MemoryFootprint.currentMB))MB"
+            )
+        case .alreadySuspended:
+            broadcastPumpCondition()
+            Log.notice(
+                .render,
+                "退后台：播放缓存已收缩（视频管线此前已降级） "
+                    + "内存=\(String(format: "%.0f", MemoryFootprint.currentMB))MB"
+            )
+        }
+    }
+
+    /// 宽限期内画中画没有被系统拉起：按原策略降级视频管线。
+    private func completeDeferredBackgroundSuspend() {
+        var suspended = false
+        lock.withLock {
+            pendingBackgroundSuspend = nil
+            if inBackground, !pictureInPictureActive, !videoSuspendedForBackground {
+                videoSuspendedForBackground = true
+                suspended = true
+            }
+        }
+        guard suspended else { return }
+        videoPipeline?.flush()
+        broadcastPumpCondition()
         Log.notice(
             .render,
-            "退后台：播放缓存已收缩，视频管线降级为纯音频 "
+            "退后台：宽限期未进入画中画，视频管线降级为纯音频 "
                 + "内存=\(String(format: "%.0f", MemoryFootprint.currentMB))MB"
         )
     }
@@ -634,11 +801,16 @@ public final class PlaybackEngine: @unchecked Sendable {
     /// 回前台：恢复原预算与视频管线。原位 seek 复用既有恢复路径，
     /// 让显示层从关键帧重新开始，不自己造新的重建逻辑。
     private func handleWillEnterForeground() {
+        var cancel: DispatchWorkItem?
         let wasSuspended = lock.withLock { () -> Bool in
+            inBackground = false
+            cancel = pendingBackgroundSuspend
+            pendingBackgroundSuspend = nil
             let previous = videoSuspendedForBackground
             videoSuspendedForBackground = false
             return previous
         }
+        cancel?.cancel()
         reader.setMemoryBudgetReduced(false)
         guard wasSuspended, videoRenderer != nil else { return }
         condition.lock()
@@ -760,14 +932,17 @@ public final class PlaybackEngine: @unchecked Sendable {
             if lastAudioPacketPos >= 0 { return (lastAudioPacketPos, lastAudioPacketPTS) }
             return (lastVideoPacketPos, lastVideoPacketPTS)
         }
-        if packet.pos >= 0, packet.pts >= 0 {
+        if packet.pos >= 0, packet.pts >= 0, packet.pts.isFinite {
             let bytesPerSecond = Double(length) / duration
             let estimate = Double(packet.pos) + (position - packet.pts) * bytesPerSecond
-            let readHead = reader.readHeadByteOffset
-            let upper = readHead >= 0 ? min(length, readHead) : length
-            return min(upper, max(0, Int64(estimate)))
+            if estimate.isFinite {
+                let readHead = reader.readHeadByteOffset
+                let upper = readHead >= 0 ? min(length, readHead) : length
+                return min(upper, max(0, Int64(estimate)))
+            }
         }
-        return Int64((position / duration) * Double(length))
+        let fallback = (position / duration) * Double(length)
+        return Int64(fallback.isFinite ? max(0, fallback) : 0)
     }
 
     public var ringResetCount: Int { reader.ringResetCount }
@@ -1164,7 +1339,8 @@ public final class PlaybackEngine: @unchecked Sendable {
     ) {
         guard packet.pointee.pos >= 0, packet.pointee.pts != Int64.min else { return }
         let pts = Double(packet.pointee.pts) * Double(timeBase.num) / Double(timeBase.den)
-        guard pts >= 0 else { return }
+        // time_base 异常（den == 0）会算出 +inf/NaN；后续 Int64(estimate) 会直接 trap。
+        guard pts >= 0, pts.isFinite else { return }
         lock.withLock {
             if audio {
                 lastAudioPacketPos = packet.pointee.pos

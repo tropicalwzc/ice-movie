@@ -31,7 +31,17 @@ patch_reverse_check() {
 patches_applied() {
   local repo="$1" patch_dir="$2"
   [ -d "$patch_dir" ] || return 0
+  # 后置 patch 可能修改前序 patch 的上下文行，导致前序 patch 无法单独
+  # reverse-check；最后一个 patch 能完整回退即代表整组 patch 已按序应用。
+  local last=""
   local patch
+  for patch in "$patch_dir"/*.patch; do
+    [ -e "$patch" ] || continue
+    last="$patch"
+  done
+  if [ -n "$last" ] && patch_reverse_check "$repo" "$last"; then
+    return 0
+  fi
   for patch in "$patch_dir"/*.patch; do
     [ -e "$patch" ] || continue
     patch_reverse_check "$repo" "$patch" || return 1
@@ -103,6 +113,10 @@ ensure_repo() {
 apply_patches() {
   local repo="$1" patch_dir="$2" name="$3"
   [ -d "$patch_dir" ] || return 0
+  if patches_applied "$repo" "$patch_dir"; then
+    echo "==== ${name}：patches 已应用 ===="
+    return 0
+  fi
   local patch
   for patch in "$patch_dir"/*.patch; do
     [ -e "$patch" ] || continue
@@ -126,11 +140,13 @@ apply_patches "$VENDOR/ffmpeg/ffmpeg-src" "$VENDOR/ffmpeg/patches" "FFmpeg"
 ensure_repo \
   "AMSMB2" "$AMSMB2_URL" "$AMSMB2_REF" "$AMSMB2_COMMIT" \
   "$VENDOR/AMSMB2" "$VENDOR/AMSMB2-patches" "840ba89da068431d82ccfe2fdc71ab07a775cdbe"
-apply_patches "$VENDOR/AMSMB2" "$VENDOR/AMSMB2-patches" "AMSMB2"
 
+# 0005 同时修补 AMSMB2 与嵌套的 libsmb2；先检出 libsmb2，patch 才能作用于其工作树。
 ensure_repo \
   "libsmb2" "$LIBSMB2_URL" "master" "$LIBSMB2_COMMIT" \
   "$VENDOR/AMSMB2/Dependencies/libsmb2"
+
+apply_patches "$VENDOR/AMSMB2" "$VENDOR/AMSMB2-patches" "AMSMB2"
 
 echo
 echo "==== 三方源码准备完成 ===="

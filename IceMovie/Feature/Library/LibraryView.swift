@@ -216,6 +216,26 @@ final class LibraryPlaybackSession: Identifiable {
 
     private var subtitlesStarted = false
     private var subtitleSeekFallbackTask: Task<Void, Never>?
+    private var externalTracksTask: Task<[SubtitleTrack], Never>?
+    private var externalMergeTask: Task<Void, Never>?
+
+    /// 外挂字幕后台扫描完成后合并；只捕获外部任务句柄与弱会话，
+    /// 关闭播放时可立即取消且不因 PreparedPlayback 被整体强持有。
+    func startExternalTracksScan(_ task: Task<[SubtitleTrack], Never>, startedAt: Double) {
+        externalTracksTask?.cancel()
+        externalTracksTask = task
+        externalMergeTask?.cancel()
+        externalMergeTask = Task { @MainActor [weak self, task] in
+            let external = await task.value
+            guard !Task.isCancelled, let self else { return }
+            self.startup.subtitleScanMilliseconds = Int(
+                (ProcessInfo.processInfo.systemUptime - startedAt) * 1000
+            )
+            self.externalTracksTask = nil
+            self.externalMergeTask = nil
+            self.mergeExternalTracks(external)
+        }
+    }
 
     /// 由播放会话在完成续播 seek 后调用，带上真实起播位置：
     /// 分片字幕直接读目标时间附近，不再先扫 0 秒、也不用空等起播稳定。
@@ -371,18 +391,19 @@ final class LibraryPlaybackSession: Identifiable {
             return
         }
         subtitleLoading = true
-        subtitleTask = Task { @MainActor in
-            defer { if !Task.isCancelled { subtitleLoading = false } }
+        let loader = self.loader
+        subtitleTask = Task { @MainActor [weak self] in
             do {
                 let began = ProcessInfo.processInfo.systemUptime
                 let loaded = try await loader.load(track)
                 // 用户可能已经切到另一条字幕：旧结果必须丢弃。
-                guard !Task.isCancelled else { return }
-                timeline = loaded.timeline
-                subtitleScript = loaded.script
-                markSubtitleCue()
-                subtitleFonts = loaded.fonts
-                subtitleError = nil
+                guard !Task.isCancelled, let self else { return }
+                self.timeline = loaded.timeline
+                self.subtitleScript = loaded.script
+                self.markSubtitleCue()
+                self.subtitleFonts = loaded.fonts
+                self.subtitleError = nil
+                self.subtitleLoading = false
                 let elapsed = Int((ProcessInfo.processInfo.systemUptime - began) * 1000)
                 Log.info(
                     .subtitle,
@@ -391,8 +412,9 @@ final class LibraryPlaybackSession: Identifiable {
                         + "渲染=\(loaded.script == nil ? "系统文字" : "libass")"
                 )
             } catch {
-                guard !Task.isCancelled else { return }
-                subtitleError = "\(track.title)：\(error.localizedDescription)"
+                guard !Task.isCancelled, let self else { return }
+                self.subtitleLoading = false
+                self.subtitleError = "\(track.title)：\(error.localizedDescription)"
                 Log.error(.subtitle, "切换字幕失败 \(track.title)：\(error.localizedDescription)")
             }
         }
@@ -646,11 +668,17 @@ final class LibraryPlaybackSession: Identifiable {
         clearSubtitleSeekRecovery()
         subtitleTask?.cancel()
         subtitleTask = nil
+        externalTracksTask?.cancel()
+        externalTracksTask = nil
+        externalMergeTask?.cancel()
+        externalMergeTask = nil
         shardedLoader?.stop()
         shardedLoader = nil
         engine.setSubtitleCollector(streamIndex: nil, onEvents: nil)
+        engine.setSeekObserver(nil)
         collectedCues.removeAll()
         sawSubtitlePackets = false
+        subtitleLoading = false
     }
 
     func adjustFontSize(_ delta: Double) {
@@ -1012,6 +1040,9 @@ struct LibraryView: View {
         return {
             imageGallery = nil
             closePlayback()
+            photoSync.cancelForDisconnect()
+            store.prepareForDisconnect()
+            Task { await store.finishDisconnect() }
             onDisconnect()
         }
     }
@@ -1048,7 +1079,9 @@ struct LibraryView: View {
         // 旧会话立即停止，避免它的预读与准备中的新文件抢 SMB 带宽。
         if let old = playback {
             old.stopSubtitles()
-            NowPlayingCenter.shared.detach(engine: old.engine)
+            NowPlayingCenter.shared.detachAll(engine: old.engine)
+            PlayerCommands.shared.detach(engine: old.engine)
+            PictureInPictureCoordinator.teardownAll(for: old.engine)
             old.engine.stop()
         }
         playback = nil
@@ -1096,6 +1129,7 @@ struct LibraryView: View {
                 return
             }
             guard let renderer = prepared.engine.videoRenderer else {
+                prepared.externalTracksTask.cancel()
                 prepared.engine.stop()
                 let failure = PlaybackFailure.interrupted("播放器渲染层未就绪")
                 store.dismissPlaybackFailure()
@@ -1107,6 +1141,7 @@ struct LibraryView: View {
                 return
             }
             if pending.cancelled || Task.isCancelled {
+                prepared.externalTracksTask.cancel()
                 prepared.engine.stop()
                 Log.info(.app, "播放准备完成后取消 \(Log.shortPath(entry.path))")
                 return
@@ -1147,14 +1182,7 @@ struct LibraryView: View {
             session.startSubtitles(at: resume ?? 0)
             prepared.engine.play()
             let scanBegan = ProcessInfo.processInfo.systemUptime
-            Task { @MainActor [weak session] in
-                let external = await prepared.externalTracksTask.value
-                guard let session else { return }
-                session.startup.subtitleScanMilliseconds = Int(
-                    (ProcessInfo.processInfo.systemUptime - scanBegan) * 1000
-                )
-                session.mergeExternalTracks(external)
-            }
+            session.startExternalTracksScan(prepared.externalTracksTask, startedAt: scanBegan)
             if let resume {
                 if prepared.startup.resumeLocated {
                     showResumeNotice(position: resume)
@@ -2377,9 +2405,11 @@ struct LibraryView: View {
         saveProgress()
         if let playback {
             playback.stopSubtitles()
-            NowPlayingCenter.shared.detach(engine: playback.engine)
+            NowPlayingCenter.shared.detachAll(engine: playback.engine)
+            PlayerCommands.shared.detach(engine: playback.engine)
+            PictureInPictureCoordinator.teardownAll(for: playback.engine)
+            playback.engine.stop()
         }
-        playback?.engine.stop()
         pendingPlayback?.cancelled = true
         pendingPlayback = nil
         playback = nil

@@ -40,6 +40,11 @@ struct RootView: View {
             } else if let libraryStore, let photoSyncModel {
                 LibraryView(store: libraryStore, photoSync: photoSyncModel) {
                     photoSyncModel.cancelForDisconnect()
+                    let store = libraryStore
+                    store.clearViewCallbacks()
+                    store.prepareForDisconnect()
+                    Task { await store.finishDisconnect() }
+                    PlaybackAudioSession.reset()
                     self.photoSyncModel = nil
                     self.libraryStore = nil
                     self.connectionMessage = nil
@@ -98,9 +103,9 @@ struct RootView: View {
         Log.info(.app, "启动 idiom=\(idiom) supportsMultipleScenes=\(UIApplication.shared.supportsMultipleScenes)")
 
         do {
-            try await PlaybackAudioSession.activate()
+            try await PlaybackAudioSession.configure()
             let session = AVAudioSession.sharedInstance()
-            Log.info(.app, "音频会话就绪 category=\(session.category.rawValue) mode=\(session.mode.rawValue)")
+            Log.info(.app, "音频会话已配置 category=\(session.category.rawValue) mode=\(session.mode.rawValue)")
         } catch {
             Log.error(.app, "音频会话初始化失败：\(error.localizedDescription)")
         }

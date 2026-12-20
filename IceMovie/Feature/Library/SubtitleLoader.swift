@@ -13,6 +13,9 @@ struct LoadedSubtitles: Sendable {
 
 /// 把一条字幕轨加载成时间轴。外挂读文件，内封用独立字节源提取，避免干扰播放读流。
 struct SubtitleLoader {
+    /// 外挂字幕整文件读取上限；超过后拒绝加载，避免异常大文件无限占用内存。
+    static let maxExternalSubtitleBytes = 32 * 1024 * 1024
+
     let source: any LibrarySource
     let entry: MediaEntry
 
@@ -32,7 +35,12 @@ struct SubtitleLoader {
             let byteSource = try await source.openSubtitleByteSource(path: path)
             do {
                 let began = ProcessInfo.processInfo.systemUptime
-                let data = try await readAll(byteSource)
+                let data = try await withTaskCancellationHandler {
+                    try await readAll(byteSource)
+                } onCancel: {
+                    (byteSource as? ReadCancelling)?.cancelReads()
+                }
+                if Task.isCancelled { throw CancellationError() }
                 await byteSource.close()
                 let text = SubtitleTextDecoder.decode(
                     data,
@@ -102,7 +110,12 @@ struct SubtitleLoader {
             let reader = try MediaReader.open(source: byteSource, label: entry.path, fastProbe: true)
             do {
                 let began = ProcessInfo.processInfo.systemUptime
-                let text = try reader.readSubtitleScript(streamIndex: index)
+                let text = try await withTaskCancellationHandler {
+                    try reader.readSubtitleScript(streamIndex: index)
+                } onCancel: {
+                    (byteSource as? ReadCancelling)?.cancelReads()
+                }
+                if Task.isCancelled { throw CancellationError() }
                 reader.close()
                 await byteSource.close()
                 let sanitized = track.format == .ass
@@ -143,12 +156,21 @@ struct SubtitleLoader {
     }
 
     private func readAll(_ source: any ByteSource) async throws -> Data {
+        let limit = Int64(Self.maxExternalSubtitleBytes)
+        if let length = source.length, length > limit {
+            throw SubtitleLoadError.tooLarge("外挂字幕", length, limit)
+        }
         var data = Data()
         var offset: Int64 = 0
         let chunkSize = 1 << 20
         while true {
+            if Task.isCancelled { throw CancellationError() }
             let chunk = try await source.read(at: offset, count: chunkSize)
+            if Task.isCancelled { throw CancellationError() }
             if chunk.isEmpty { break }
+            if Int64(data.count) + Int64(chunk.count) > limit {
+                throw SubtitleLoadError.tooLarge("外挂字幕", Int64(data.count) + Int64(chunk.count), limit)
+            }
             data.append(chunk)
             offset += Int64(chunk.count)
             if let length = source.length, offset >= length { break }
@@ -328,11 +350,14 @@ enum SubtitleTextDecoder {
 enum SubtitleLoadError: LocalizedError {
     case empty(String)
     case unsupportedBitmap(String)
+    case tooLarge(String, Int64, Int64)
 
     var errorDescription: String? {
         switch self {
         case .empty(let title): "字幕没有可显示的内容：\(title)"
         case .unsupportedBitmap(let title): "位图字幕暂不支持：\(title)"
+        case .tooLarge(let title, let actual, let limit):
+            "\(title)过大（\(actual / (1024 * 1024))MB，上限 \(limit / (1024 * 1024))MB）"
         }
     }
 }

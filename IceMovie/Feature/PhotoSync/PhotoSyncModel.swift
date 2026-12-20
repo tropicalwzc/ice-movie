@@ -157,6 +157,8 @@ final class PhotoSyncModel {
     @ObservationIgnored private var didSetIdleTimer = false
     @ObservationIgnored private var interruptedByBackground = false
     @ObservationIgnored private var autoStartAfterScan = false
+    /// 同步运行代次：前台/后台切换、断开或重新开始后丢弃过期结果。
+    @ObservationIgnored private var runGeneration = 0
 
     init(
         store: LibraryStore,
@@ -350,6 +352,8 @@ final class PhotoSyncModel {
         }
 
         autoHideTask?.cancel()
+        runGeneration &+= 1
+        let generation = runGeneration
         cancelActiveTask()
         plan = nil
         summary = nil
@@ -369,15 +373,16 @@ final class PhotoSyncModel {
         isSheetPresented = true
 
         task = Task { [weak self] in
-            await self?.scanForSync()
+            await self?.scanForSync(generation: generation)
         }
     }
 
-    private func scanForSync() async {
+    private func scanForSync(generation: Int) async {
         var status = await client.authorizationStatus()
         if status == .notDetermined {
             status = await client.requestAuthorization()
         }
+        guard generation == runGeneration, !Task.isCancelled else { return }
         authorizationStatus = status
         isLimitedAccess = status.isLimited
         Log.info(
@@ -409,6 +414,7 @@ final class PhotoSyncModel {
             if let warning = await manifestStore.warning() {
                 Log.notice(.app, "照片同步清单重建 \(warning)")
             }
+            guard generation == runGeneration, !Task.isCancelled else { return }
 
             let engine = PhotoSyncEngine(
                 source: store.source,
@@ -421,6 +427,7 @@ final class PhotoSyncModel {
                 authorization: status
             )
             try Task.checkCancellation()
+            guard generation == runGeneration else { return }
             self.plan = plan
             self.total = plan.candidates.count
             self.processed = 0
@@ -438,11 +445,15 @@ final class PhotoSyncModel {
                 }
             }
         } catch is CancellationError {
+            guard generation == runGeneration else { return }
             autoStartAfterScan = false
+            setIdleTimer(false)
             phase = .idle
             isSheetPresented = false
         } catch {
+            guard generation == runGeneration else { return }
             autoStartAfterScan = false
+            setIdleTimer(false)
             dismissSheetAndShowAlert(.scanFailed(error.localizedDescription))
             Log.error(.app, "照片同步扫描失败 \(error.localizedDescription)")
         }
@@ -480,6 +491,9 @@ final class PhotoSyncModel {
             effectivePlan = plan
         }
 
+        runGeneration &+= 1
+        let generation = runGeneration
+        let targetPath = target.path
         self.plan = effectivePlan
         self.total = effectivePlan.candidates.count
         processed = 0
@@ -503,18 +517,20 @@ final class PhotoSyncModel {
             targetPath: target.path,
             timeZone: timeZone
         )
+        let cancellation = self.cancellation
+        let rateMeter = self.rateMeter
         task = Task { [weak self] in
-            guard let self else { return }
             let result = await engine.upload(
                 plan: effectivePlan,
                 manifestStore: manifestStore,
                 rateMeter: rateMeter,
                 cancellation: cancellation,
-                progress: { event in
-                    self.apply(event)
+                progress: { [weak self] event in
+                    self?.apply(event)
                 }
             )
-            await self.finish(result)
+            guard let self, self.runGeneration == generation else { return }
+            await self.finish(result, generation: generation, targetPath: targetPath)
         }
     }
 
@@ -532,7 +548,12 @@ final class PhotoSyncModel {
         }
     }
 
-    private func finish(_ result: PhotoSyncUploadResult) async {
+    private func finish(
+        _ result: PhotoSyncUploadResult,
+        generation: Int,
+        targetPath: String
+    ) async {
+        guard generation == runGeneration else { return }
         stopRateTask()
         setIdleTimer(false)
 
@@ -568,14 +589,13 @@ final class PhotoSyncModel {
         phase = interrupted ? .interrupted : .summary
         isSheetPresented = interrupted || !result.failures.isEmpty
 
+        guard generation == runGeneration, self.target?.path == targetPath else { return }
         targetStore.markSynced(
             store.source.hostName,
             store.source.shareName,
             Date()
         )
-        if let targetPath = target?.path {
-            await store.refreshDirectoryAfterPhotoSync(path: targetPath)
-        }
+        await store.refreshDirectoryAfterPhotoSync(path: targetPath)
 
         if interrupted {
             Log.error(
@@ -664,7 +684,12 @@ final class PhotoSyncModel {
 
     /// 断开连接或退出媒体库时停止同步，避免后台继续持有 SMB 会话和屏幕常亮。
     func cancelForDisconnect() {
+        runGeneration &+= 1
+        autoHideTask?.cancel()
+        autoStartAfterScan = false
+        interruptedByBackground = false
         cancelActiveTask()
+        setIdleTimer(false)
         phase = .idle
         isSheetPresented = false
         summary = nil
@@ -678,13 +703,30 @@ final class PhotoSyncModel {
     }
 
     func handleScenePhase(_ scenePhase: ScenePhase) {
-        guard phase == .uploading else { return }
-        if scenePhase != .active {
-            interruptedByBackground = true
-            isCancelling = true
+        guard scenePhase != .active else { return }
+        // `.inactive` 不一定是退后台：系统相册授权弹窗、控制中心、来电浮层都会触发；
+        // 扫描在等待授权弹窗时不能被取消，否则首次同步会静默失效。
+        if scenePhase == .background, phase == .scanning {
+            // 扫描阶段退后台：丢弃过期结果并复位界面，不再继续枚举 SMB。
+            runGeneration &+= 1
+            autoStartAfterScan = false
             cancellation.cancel()
             task?.cancel()
+            task = nil
+            stopRateTask()
+            setIdleTimer(false)
+            phase = .idle
+            isSheetPresented = false
+            Log.notice(.app, "照片同步扫描因退后台取消")
+            return
         }
+        guard phase == .uploading else { return }
+        interruptedByBackground = true
+        isCancelling = true
+        cancellation.cancel()
+        task?.cancel()
+        stopRateTask()
+        setIdleTimer(false)
     }
 
     private func cancelActiveTask() {

@@ -8,7 +8,7 @@ import IceCore
 /// 顺序读取时绝大多数请求都命中窗口，只有跨越窗口边界才真正读一次网络。
 /// 跳转只需要移动读取位置，窗口越界时自然失效。
 final class AVIOBridge {
-    private let source: any ByteSource
+    private var source: (any ByteSource)?
     private let maxWindowSize: Int
     private let startWindowSize: Int
     private var currentWindowSize: Int
@@ -34,7 +34,7 @@ final class AVIOBridge {
         (source as? BufferMetricsProviding)?.bufferedAheadBytes ?? 0
     }
 
-    var sourceLength: Int64? { source.length }
+    var sourceLength: Int64? { source?.length }
 
     func setRetainBackBytes(_ bytes: Int64) {
         (source as? BufferRetentionProviding)?.setRetainBackBytes(bytes)
@@ -158,6 +158,21 @@ final class AVIOBridge {
         releaseContext()
     }
 
+    /// 关闭播放入口：取消在途读取、释放 AVIO 上下文并释放字节源强引用。
+    /// 必须在播放泵退出后调用，避免与 FFmpeg 读回调竞态。
+    func shutdown() {
+        cancelReads()
+        releaseContext()
+        guard let ownedSource = source else { return }
+        source = nil
+        if let cancelling = ownedSource as? ReadCancelling {
+            cancelling.cancelReads()
+        }
+        Task.detached(priority: .utility) {
+            await ownedSource.close()
+        }
+    }
+
     /// 释放 AVIO 上下文。使用方必须在关闭 `AVFormatContext` 之后调用一次。
     func releaseContext() {
         // 必须先把指针取出再清属性：之后从属性读回的是刚置过的 nil，
@@ -204,10 +219,10 @@ final class AVIOBridge {
         case SEEK_CUR:
             position += offset
         case SEEK_END:
-            guard let length = source.length else { return -1 }
+            guard let length = source?.length else { return -1 }
             position = length + offset
         case 0x10000: // AVSEEK_SIZE
-            return source.length ?? -1
+            return source?.length ?? -1
         default:
             return -1
         }
@@ -274,9 +289,12 @@ final class AVIOBridge {
     /// 这段等待发生在 FFmpeg 自己的线程上，不会占用 Swift 并发池。
     /// 读取任务与等待线程使用同一 QoS（userInitiated），避免优先级反转。
     private func readSynchronously(at offset: Int64, count: Int) -> ReadResult {
-        let semaphore = DispatchSemaphore(value: 0)
         let box = ReadResult()
-        let source = self.source
+        guard let source = self.source else {
+            box.error = ByteSourceError.closed
+            return box
+        }
+        let semaphore = DispatchSemaphore(value: 0)
         Task.detached(priority: .userInitiated) {
             do {
                 box.data = try await source.read(at: offset, count: count)

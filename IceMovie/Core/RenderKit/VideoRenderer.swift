@@ -23,6 +23,10 @@ public final class VideoRenderer: @unchecked Sendable {
         public var lastRecoveryPosition: Double = 0
         /// 已投递到主线程、尚未 consume 的样本数；用于定位显示层背压。
         public var pendingDispatch = 0
+        /// 已投递到主线程、尚未 consume 的样本压缩字节数上限守卫。
+        public var pendingDispatchBytes = 0
+        /// 因主线程背压达到上限而丢弃的样本数。
+        public var pendingDropped = 0
         /// 回放缓存因"连续段超出窗口"整段重建的次数。频繁重建意味着
         /// 关键帧间隔大于缓存窗口，旋转/重建会退化为一次刷新 seek。
         public var recentRestarts = 0
@@ -54,6 +58,9 @@ public final class VideoRenderer: @unchecked Sendable {
     /// 缓存段同时受帧数和压缩字节数限制，避免高码率 120 帧占用数百 MB。
     private let recentLimit = 120
     private let recentByteLimit = 32 * 1024 * 1024
+    /// 主队列待消费样本的有界上限：主线程阻塞/重建时防止无界投递与内存增长。
+    private let pendingDispatchLimit = 24
+    private let pendingDispatchByteLimit = 48 * 1024 * 1024
     /// 缓存是否在等关键帧重新开始。与 `needsKeyframe` 不同：它只影响
     /// “要不要往 recent 里放”，不会拦下已绑定显示层的正常送帧。
     private var recentAwaitingKeyframe = true
@@ -330,6 +337,8 @@ public final class VideoRenderer: @unchecked Sendable {
             needsKeyframe = true
             clearRecentLocked()
             recentAwaitingKeyframe = true
+            // 旧帧已全部失效，不能再用旧帧的领先量挡住播放泵继续读关键帧。
+            stats.lastEnqueuedTime = 0
             stats.flushes += 1
         }
         DispatchQueue.main.async { [weak self] in
@@ -421,10 +430,27 @@ public final class VideoRenderer: @unchecked Sendable {
                 }
             }
             dispatchGeneration = bindingGeneration
+            if layer != nil {
+                if stats.pendingDispatch >= pendingDispatchLimit
+                    || stats.pendingDispatchBytes + box.bytes > pendingDispatchByteLimit {
+                    // 主线程消费已经落后：丢弃新样本并使已排队的旧分发失效，
+                    // 等下一个关键帧重新建立连续段，避免主队列积压无界增长。
+                    stats.pendingDropped += 1
+                    bindingGeneration &+= 1
+                    needsKeyframe = true
+                    recentAwaitingKeyframe = true
+                    clearRecentLocked()
+                    stats.lastEnqueuedTime = 0
+                    sampleBox = nil
+                    return true
+                }
+                stats.pendingDispatch += 1
+                stats.pendingDispatchBytes += box.bytes
+                stats.lastEnqueuedTime = max(stats.lastEnqueuedTime, box.presentationTime)
+            }
             return layer == nil
         }
         guard !unbound, let box = sampleBox else { return }
-        lock.withLock { stats.pendingDispatch += 1 }
         DispatchQueue.main.async { [weak self] in
             MainActor.assumeIsolated {
                 self?.consume(box, generation: dispatchGeneration)
@@ -436,6 +462,7 @@ public final class VideoRenderer: @unchecked Sendable {
     private func consume(_ box: SampleBox, generation: Int) {
         lock.lock()
         stats.pendingDispatch = max(0, stats.pendingDispatch - 1)
+        stats.pendingDispatchBytes = max(0, stats.pendingDispatchBytes - box.bytes)
         // 绑定重建后，本次分发对应的帧已由 bind() 从 recent 回放；
         // 代次不匹配说明是绑定前的旧分发，直接丢弃，避免同一帧
         // 第二次进入新显示层。

@@ -1,0 +1,1177 @@
+diff --git a/AMSMB2/AMSMB2.swift b/AMSMB2/AMSMB2.swift
+--- a/AMSMB2/AMSMB2.swift
++++ b/AMSMB2/AMSMB2.swift
+@@ -25,7 +25,20 @@
+         (_ bytes: Int64, _ soFar: Int64, _ total: Int64) -> Int64?)?
+ 
+     // 本地补丁：由 fileprivate 放宽为 internal，使同模块的 SMBSession 能复用底层句柄做随机读。
+-    var client: SMB2Client?
++    // 所有读写必须经 `currentClient()` / `connectLock`，避免 disconnect/connect 与并发队列 ARC 竞争。
++    private var _client: SMB2Client?
++    var client: SMB2Client? {
++        get {
++            connectLock.lock()
++            defer { connectLock.unlock() }
++            return _client
++        }
++        set {
++            connectLock.lock()
++            defer { connectLock.unlock() }
++            _client = newValue
++        }
++    }
+ 
+     /// SMB2 Share URL.
+     public let url: URL
+@@ -37,19 +50,35 @@
+     fileprivate let q: DispatchQueue
+     fileprivate var _timeout: TimeInterval
+ 
+-    fileprivate let connectLock = NSLock()
++    fileprivate let connectLock = NSRecursiveLock()
+     fileprivate let operationLock = NSCondition()
+     fileprivate var operationCount: Int = 0
++
++    /// 获取当前有效客户端快照；断开/重连过程中不会返回已清空或已关闭的客户端。
++    fileprivate func currentClient() throws -> SMB2Client {
++        connectLock.lock()
++        defer { connectLock.unlock() }
++        guard let client = _client, client.fileDescriptor >= 0 else {
++            throw POSIXError(.ENOTCONN, description: "SMB2 server not connected.")
++        }
++        return client
++    }
+ 
++    private func clientSnapshot() -> SMB2Client? {
++        connectLock.lock()
++        defer { connectLock.unlock() }
++        return _client
++    }
++
+     /// The timeout interval to use when doing an operation until getting response. Default value is 60 seconds.
+     /// Set this to 0 or negative value in order to disable it.
+     open var timeout: TimeInterval {
+         get {
+-            client?.timeout ?? _timeout
++            clientSnapshot()?.timeout ?? _timeout
+         }
+         set {
+             _timeout = newValue
+-            client?.timeout = newValue
++            clientSnapshot()?.timeout = newValue
+         }
+     }
+ 
+@@ -63,15 +92,16 @@
+ 
+     public var customMirror: Mirror {
+         var c: [(label: String?, value: Any)] = []
++        let snapshot = clientSnapshot()
+ 
+         c.append((label: "url", value: url))
+-        c.append((label: "isConnected", value: (client?.isConnected ?? false)))
++        c.append((label: "isConnected", value: (snapshot?.isConnected ?? false)))
+         c.append((label: "timeout", value: _timeout))
+         if _domain.isEmpty { c.append((label: "domain", value: _domain)) }
+         if _workstation.isEmpty { c.append((label: "workstation", value: _workstation)) }
+         if _workstation.isEmpty { c.append((label: "workstation", value: _workstation)) }
+         c.append((label: "user", value: _user))
+-        if let connectedShare = client?.share { c.append((label: "share", value: connectedShare)) }
++        if let connectedShare = snapshot?.share { c.append((label: "share", value: connectedShare)) }
+ 
+         let m = Mirror(self, children: c, displayStyle: .class)
+         return m
+@@ -243,13 +273,18 @@
+             if self.client == nil || self.client?.fileDescriptor == -1
+                 || self.client?.share != name
+             {
++                self.client = nil
+                 self.client = try self.connect(shareName: name, encrypted: encrypted)
+             }
+ 
+             // Workaround disgraceful disconnect issue (e.g. server timeout)
+             do {
+-                try self.client!.echo()
++                guard let current = self.client else {
++                    throw POSIXError(.ENOTCONN)
++                }
++                try current.echo()
+             } catch {
++                self.client = nil
+                 self.client = try self.connect(shareName: name, encrypted: encrypted)
+             }
+         }
+@@ -283,18 +318,19 @@
+         gracefully: Bool = false, completionHandler: SimpleCompletionHandler = nil
+     ) {
+         q.async {
+-            do {
+-                self.connectLock.lock()
+-                defer { self.connectLock.unlock() }
+-                if gracefully {
+-                    self.operationLock.lock()
+-                    while self.operationCount > 0 {
+-                        self.operationLock.wait()
+-                    }
+-                    self.operationLock.unlock()
++            if gracefully {
++                self.operationLock.lock()
++                while self.operationCount > 0 {
++                    self.operationLock.wait()
+                 }
+-                try self.client?.disconnect()
+-                self.client = nil
++                self.operationLock.unlock()
++            }
++            self.connectLock.lock()
++            let client = self.client
++            self.client = nil
++            self.connectLock.unlock()
++            do {
++                try client?.disconnect()
+                 completionHandler?(nil)
+             } catch {
+                 completionHandler?(error)
+@@ -1434,7 +1470,6 @@
+ 
+     private func connect(shareName: String, encrypted: Bool) throws -> SMB2Client {
+         let client = try SMB2Client(timeout: _timeout)
+-        self.client = client
+         initClient(client, encrypted: encrypted)
+         let server = url.host! + (url.port.map { ":\($0)" } ?? "")
+         try client.connect(server: server, share: shareName, user: _user)
+@@ -1460,7 +1495,7 @@
+     ) {
+         queue {
+             do {
+-                try handler(self.client.unwrap())
++                try handler(self.currentClient())
+                 completionHandler?(nil)
+             } catch {
+                 completionHandler?(error)
+@@ -1475,7 +1510,7 @@
+         queue {
+             completionHandler(
+                 .init(catching: { () -> T in
+-                    try handler(self.client.unwrap())
++                    try handler(self.currentClient())
+                 })
+             )
+         }
+@@ -1505,14 +1540,15 @@
+     {
+         var contents = [[URLResourceKey: any Sendable]]()
+         let dir = try SMB2Directory(path.canonical, on: client)
+-        for ent in dir {
+-            let name = String(cString: ent.name)
++        for ent in try dir.entries() {
++            let name = ent.name
+             if [".", ".."].contains(name) { continue }
+             var result = [URLResourceKey: any Sendable]()
+             result[.nameKey] = name
+             result[.pathKey] =
+-                path.fileURL().appendingPathComponent(name, isDirectory: ent.st.isDirectory).path
+-            ent.st.populateResourceValue(&result)
++                path.fileURL().appendingPathComponent(name, isDirectory: ent.stat.isDirectory).path
++            var stat = ent.stat
++            stat.populateResourceValue(&result)
+             contents.append(result)
+         }
+ 
+diff --git a/AMSMB2/Context.swift b/AMSMB2/Context.swift
+--- a/AMSMB2/Context.swift
++++ b/AMSMB2/Context.swift
+@@ -44,6 +44,7 @@
+         }
+         try? withThreadSafeContext { context in
+             self.context = nil
++            invalidateFileHandlesLocked()
+             smb2_destroy_context(context)
+         }
+     }
+@@ -58,14 +59,24 @@
+         return try handler(context.unwrap())
+     }
+ 
++    /// 在上下文锁内读取可选 context 的快照；context 已销毁时返回 nil 而不是悬挂指针。
++    func withContextSnapshot<R>(_ handler: (UnsafeMutablePointer<smb2_context>?) -> R) -> R {
++        _context_lock.lock()
++        defer {
++            _context_lock.unlock()
++        }
++        return handler(context)
++    }
++
+     public var debugDescription: String {
+         String(reflecting: self)
+     }
+ 
+     public var customMirror: Mirror {
+         var c: [(label: String?, value: Any)] = []
+-        if context != nil {
+-            c.append((label: "server", value: server!))
++        let hasContext = withContextSnapshot { $0 != nil }
++        if hasContext {
++            c.append((label: "server", value: server ?? ""))
+             c.append((label: "securityMode", value: securityMode))
+             c.append((label: "authentication", value: authentication))
+             clientGuid.map { c.append((label: "clientGuid", value: $0)) }
+@@ -85,7 +96,9 @@
+ extension SMB2Client {
+     var workstation: String {
+         get {
+-            (context?.pointee.workstation).map(String.init(cString:)) ?? ""
++            withContextSnapshot {
++                ($0?.pointee.workstation).map(String.init(cString:)) ?? ""
++            }
+         }
+         set {
+             try? withThreadSafeContext { context in
+@@ -96,7 +109,9 @@
+ 
+     var domain: String {
+         get {
+-            (context?.pointee.domain).map(String.init(cString:)) ?? ""
++            withContextSnapshot {
++                ($0?.pointee.domain).map(String.init(cString:)) ?? ""
++            }
+         }
+         set {
+             try? withThreadSafeContext { context in
+@@ -107,7 +122,9 @@
+ 
+     var user: String {
+         get {
+-            (context?.pointee.user).map(String.init(cString:)) ?? ""
++            withContextSnapshot {
++                ($0?.pointee.user).map(String.init(cString:)) ?? ""
++            }
+         }
+         set {
+             try? withThreadSafeContext { context in
+@@ -118,7 +135,9 @@
+ 
+     var password: String {
+         get {
+-            (context?.pointee.password).map(String.init(cString:)) ?? ""
++            withContextSnapshot {
++                ($0?.pointee.password).map(String.init(cString:)) ?? ""
++            }
+         }
+         set {
+             try? withThreadSafeContext { context in
+@@ -129,7 +148,9 @@
+ 
+     var securityMode: NegotiateSigning {
+         get {
+-            (context?.pointee.security_mode).flatMap(NegotiateSigning.init(rawValue:)) ?? []
++            withContextSnapshot {
++                ($0?.pointee.security_mode).flatMap(NegotiateSigning.init(rawValue:)) ?? []
++            }
+         }
+         set {
+             try? withThreadSafeContext { context in
+@@ -140,7 +161,7 @@
+ 
+     var seal: Bool {
+         get {
+-            context?.pointee.seal ?? 0 != 0
++            withContextSnapshot { ($0?.pointee.seal ?? 0) != 0 }
+         }
+         set {
+             try? withThreadSafeContext { context in
+@@ -151,7 +172,7 @@
+ 
+     var authentication: Security {
+         get {
+-            context?.pointee.sec ?? .undefined
++            withContextSnapshot { $0?.pointee.sec ?? .undefined }
+         }
+         set {
+             try? withThreadSafeContext { context in
+@@ -161,33 +182,43 @@
+     }
+ 
+     var clientGuid: UUID? {
+-        guard let guid = try? smb2_get_client_guid(context.unwrap()) else {
+-            return nil
++        withContextSnapshot { context in
++            guard let context,
++                  let guid = try? smb2_get_client_guid(context) else {
++                return nil
++            }
++            let uuid = UnsafeRawPointer(guid).assumingMemoryBound(to: uuid_t.self).pointee
++            return UUID(uuid: uuid)
+         }
+-        let uuid = UnsafeRawPointer(guid).assumingMemoryBound(to: uuid_t.self).pointee
+-        return UUID(uuid: uuid)
+     }
+ 
+     var server: String? {
+-        context?.pointee.server.map(String.init(cString:))
++        withContextSnapshot { $0?.pointee.server.map(String.init(cString:)) }
+     }
+ 
+     var share: String? {
+-        context?.pointee.share.map(String.init(cString:))
++        withContextSnapshot { $0?.pointee.share.map(String.init(cString:)) }
+     }
+ 
+     var version: Version {
+-        (context?.pointee.dialect).map { Version(rawValue: UInt32($0)) } ?? .any
++        withContextSnapshot {
++            ($0?.pointee.dialect).map { Version(rawValue: UInt32($0)) } ?? .any
++        }
+     }
+     
+     var passthrough: Bool {
+         get {
+-            var result: Int32 = 0
+-            smb2_get_passthrough(context, &result)
+-            return result != 0
++            withContextSnapshot { context in
++                guard let context else { return false }
++                var result: Int32 = 0
++                smb2_get_passthrough(context, &result)
++                return result != 0
++            }
+         }
+         set {
+-            smb2_set_passthrough(context, newValue ? 1 : 0)
++            try? withThreadSafeContext { context in
++                smb2_set_passthrough(context, newValue ? 1 : 0)
++            }
+         }
+     }
+ 
+@@ -196,19 +227,28 @@
+     }
+ 
+     var fileDescriptor: Int32 {
+-        do {
+-            return try smb2_get_fd(context.unwrap())
+-        } catch {
+-            return -1
++        withContextSnapshot { context in
++            guard let context else { return -1 }
++            do {
++                return try smb2_get_fd(context)
++            } catch {
++                return -1
++            }
+         }
+     }
+ 
+     var error: String? {
+-        smb2_get_error(context).map(String.init(cString:))
++        withContextSnapshot { context in
++            guard let context else { return nil }
++            return smb2_get_error(context).map(String.init(cString:))
++        }
+     }
+     
+     var ntError: NTStatus {
+-        .init(rawValue: smb2_get_nterror(context))
++        withContextSnapshot { context in
++            guard let context else { return NTStatus(rawValue: UInt32(0)) }
++            return NTStatus(rawValue: smb2_get_nterror(context))
++        }
+     }
+     
+     var errno: Int32 {
+@@ -216,20 +256,34 @@
+     }
+     
+     var maximumTransactionSize: Int {
+-        (context?.pointee.max_transact_size).map(Int.init) ?? 65535
++        withContextSnapshot {
++            ($0?.pointee.max_transact_size).map(Int.init) ?? 65535
++        }
+     }
+ 
+     func whichEvents() throws -> Int16 {
+-        try Int16(truncatingIfNeeded: smb2_which_events(context.unwrap()))
++        try withThreadSafeContext { context in
++            Int16(truncatingIfNeeded: smb2_which_events(context))
++        }
+     }
+ 
+     func service(revents: Int32) throws {
+-        let result = smb2_service(context, revents)
++        _context_lock.lock()
++        guard let current = context else {
++            _context_lock.unlock()
++            throw POSIXError(.ENOTCONN)
++        }
++        let result = smb2_service(current, revents)
+         if result < 0 {
+-            invalidateFileHandlesLocked()
+-            smb2_destroy_context(context)
++            let message = smb2_get_error(current).map(String.init(cString:))
++            // 先摘除引用并推进代次，再销毁 context；其他线程在锁内快照到 nil 而不会使用旧指针。
+             context = nil
+-            try POSIXError.throwIfError(result, description: error)
++            invalidateFileHandlesLocked()
++            smb2_destroy_context(current)
++            _context_lock.unlock()
++            try POSIXError.throwIfError(result, description: message)
++        } else {
++            _context_lock.unlock()
+         }
+     }
+ }
+@@ -401,6 +455,10 @@
+     }
+ 
+     private func abandonConnection() {
++        _context_lock.lock()
++        defer {
++            _context_lock.unlock()
++        }
+         guard let context else { return }
+         self.context = nil
+         invalidateFileHandlesLocked()
+diff --git a/AMSMB2/Directory.swift b/AMSMB2/Directory.swift
+--- a/AMSMB2/Directory.swift
++++ b/AMSMB2/Directory.swift
+@@ -12,70 +12,59 @@
+ 
+ typealias smb2dirPointer = UnsafeMutablePointer<smb2dir>?
+ 
+-/// - Note: This class is NOT thread-safe.
+-final class SMB2Directory: Collection {
++/// 目录句柄封装。每次遍历都在客户端上下文锁内校验所属客户端与目录代次，
++/// 避免 disconnect/reconnect 释放底层 `smb2dir` 后仍被访问。
++final class SMB2Directory {
++    struct Entry {
++        let name: String
++        let stat: smb2_stat_64
++    }
++
+     private let path: String
+     private let client: SMB2Client
++    private let generation: UInt64
+     private var handle: smb2dirPointer
+ 
+     init(_ path: String, on client: SMB2Client) throws {
+         self.path = path
+-        let (_, handle) = try client.async_await(dataHandler: OpaquePointer.init) { context, cbPtr -> Int32 in
+-            smb2_opendir_async(context, path, SMB2Client.generic_handler, cbPtr)
++        let (handle, generation) = try client.withThreadSafeContext { _ -> (OpaquePointer, UInt64) in
++            let generation = client.handleGeneration
++            let (_, handle) = try client.async_await(dataHandler: OpaquePointer.init) {
++                context, cbPtr -> Int32 in
++                smb2_opendir_async(context, path, SMB2Client.generic_handler, cbPtr)
++            }
++            return (handle, generation)
+         }
+-        
+         self.client = client
+         self.handle = .init(handle)
++        self.generation = generation
+     }
+ 
+     deinit {
+-        try? client.withThreadSafeContext { context in
++        _ = try? client.withThreadSafeContext { context in
++            guard let handle else { return }
++            self.handle = nil
++            guard client.handleGeneration == generation else { return }
+             smb2_closedir(context, handle)
+         }
+     }
+-    
+-    func makeIterator() -> AnyIterator<smb2dirent> {
+-        let context = client.context
+-        smb2_rewinddir(context, handle)
+-        return AnyIterator { [handle] in
+-            smb2_readdir(context, handle)?.pointee
+-        }
+-    }
+ 
+-    var startIndex: Int {
+-        0
+-    }
+-
+-    var endIndex: Int {
+-        count
+-    }
+-
+-    var count: Int {
+-        let context = client.context
+-        let currentPos = smb2_telldir(context, handle)
+-        defer {
+-            smb2_seekdir(context, handle, currentPos)
++    /// 在锁内一次性读完当前目录，返回拥有所有权的 Swift 字符串与 stat 副本。
++    func entries() throws -> [Entry] {
++        try client.withThreadSafeContext { context in
++            guard let handle else { throw POSIXError(.EBADF) }
++            guard client.handleGeneration == generation else {
++                self.handle = nil
++                throw POSIXError(.ENOTCONN)
++            }
++            smb2_rewinddir(context, handle)
++            var result: [Entry] = []
++            while let pointer = smb2_readdir(context, handle) {
++                let ent = pointer.pointee
++                guard let namePointer = ent.name else { continue }
++                result.append(Entry(name: String(cString: namePointer), stat: ent.st))
++            }
++            return result
+         }
+-
+-        smb2_rewinddir(context, handle)
+-        var result = 0
+-        while smb2_readdir(context, handle) != nil {
+-            result += 1
+-        }
+-        return result
+     }
+-
+-    subscript(_: Int) -> smb2dirent {
+-        let context = client.context
+-        let currentPos = smb2_telldir(context, handle)
+-        smb2_seekdir(context, handle, 0)
+-        defer {
+-            smb2_seekdir(context, handle, currentPos)
+-        }
+-        return smb2_readdir(context, handle).pointee
+-    }
+-
+-    func index(after index: Int) -> Int {
+-        index + 1
+-    }
+ }
+diff --git a/AMSMB2/FileHandle.swift b/AMSMB2/FileHandle.swift
+--- a/AMSMB2/FileHandle.swift
++++ b/AMSMB2/FileHandle.swift
+@@ -29,6 +29,22 @@
+         self.client === client
+     }
+ 
++    /// 本地校验句柄是否仍绑定到当前客户端上下文和代次；不发起网络请求。
++    /// 热路径据此避免每一块读都回问 SMBClient actor。
++    var isLocallyUsable: Bool {
++        (try? client.withThreadSafeContext { _ in
++            handle != nil && client.handleGeneration == generation
++        }) ?? false
++    }
++
++    /// 调用方必须已持有客户端上下文锁。
++    private func fileIdLocked(_ handle: smb2fh) throws -> UUID {
++        guard let fileId = smb2_get_file_id(handle) else {
++            throw POSIXError(.EBADF)
++        }
++        return UUID(uuid: fileId.pointee)
++    }
++
+     /// 在客户端上下文锁内校验并取用当前句柄。
+     ///
+     /// 保证 `handle` 指针的读取、失效判断与实际 libsmb2 调用互斥（`close()` 与
+@@ -71,7 +87,7 @@
+         try self.init(path, flags: O_RDWR | O_CREAT | O_EXCL, on: client)
+     }
+ 
+-    convenience init(
++    init(
+         path: String,
+         opLock: OpLock = .none,
+         impersonation: ImpersonationLevel = .impersonation,
+@@ -83,26 +99,36 @@
+     ) throws {
+         var leaseData = opLock.leaseContext.map { Data($0.regions.joined()) } ?? .init()
+         defer { withExtendedLifetime(leaseData) {} }
+-        let (_, result) = try path.replacingOccurrences(of: "/", with: "\\").withCString { path in
+-            try client.async_await_pdu(dataHandler: SMB2FileID.init) {
+-                context, cbPtr -> UnsafeMutablePointer<smb2_pdu>? in
+-                var req = smb2_create_request()
+-                req.requested_oplock_level = opLock.lockLevel
+-                req.impersonation_level = impersonation.rawValue
+-                req.desired_access = desiredAccess.rawValue
+-                req.file_attributes = fileAttributes.rawValue
+-                req.share_access = shareAccess.rawValue
+-                req.create_disposition = createDisposition.rawValue
+-                req.create_options = createOptions.rawValue
+-                req.name = path
+-                leaseData.withUnsafeMutableBytes {
+-                    req.create_context = $0.count > 0 ? $0.baseAddress?.assumingMemoryBound(to: UInt8.self) : nil
+-                    req.create_context_length = UInt32($0.count)
++        // open/create 与转换为 smb2fh、记录 generation 必须在同一持锁区间完成，
++        // 否则 disconnect 可能在两步之间释放刚创建的句柄并留下“旧句柄 + 新代次”。
++        let (handle, generation) = try client.withThreadSafeContext { context -> (smb2fh?, UInt64) in
++            let generation = client.handleGeneration
++            let (_, result) = try path.replacingOccurrences(of: "/", with: "\\").withCString { path in
++                try client.async_await_pdu(dataHandler: SMB2FileID.init) {
++                    context, cbPtr -> UnsafeMutablePointer<smb2_pdu>? in
++                    var req = smb2_create_request()
++                    req.requested_oplock_level = opLock.lockLevel
++                    req.impersonation_level = impersonation.rawValue
++                    req.desired_access = desiredAccess.rawValue
++                    req.file_attributes = fileAttributes.rawValue
++                    req.share_access = shareAccess.rawValue
++                    req.create_disposition = createDisposition.rawValue
++                    req.create_options = createOptions.rawValue
++                    req.name = path
++                    leaseData.withUnsafeMutableBytes {
++                        req.create_context = $0.count > 0 ? $0.baseAddress?.assumingMemoryBound(to: UInt8.self) : nil
++                        req.create_context_length = UInt32($0.count)
++                    }
++                    return smb2_cmd_create_async(context, &req, SMB2Client.generic_handler, cbPtr)
+                 }
+-                return smb2_cmd_create_async(context, &req, SMB2Client.generic_handler, cbPtr)
+             }
++            var fileId = result.rawValue
++            let handle = smb2_fh_from_file_id(context, &fileId)
++            return (handle, generation)
+         }
+-        try self.init(fileDescriptor: result.rawValue, on: client)
++        self.client = client
++        self.generation = generation
++        self.handle = handle
+     }
+     
+     convenience init(path: String, flags: Int32, lock: OpLock = .none, on client: SMB2Client) throws {
+@@ -118,41 +144,64 @@
+     }
+ 
+     init(fileDescriptor: smb2_file_id, on client: SMB2Client) throws {
+-        self.client = client
+-        self.generation = client.handleGeneration
+         var fileDescriptor = fileDescriptor
+-        self.handle = smb2_fh_from_file_id(client.context, &fileDescriptor)
++        let (handle, generation) = try client.withThreadSafeContext { context -> (smb2fh?, UInt64) in
++            let generation = client.handleGeneration
++            let handle = smb2_fh_from_file_id(context, &fileDescriptor)
++            return (handle, generation)
++        }
++        self.client = client
++        self.generation = generation
++        self.handle = handle
+     }
+ 
+     // This initializer does not support O_SYMLINK.
+     private init(_ path: String, flags: Int32, lock: OpLock = .none, on client: SMB2Client) throws {
+-        let (_, handle) = try client.async_await(dataHandler: OpaquePointer.init) {
+-            context, cbPtr -> Int32 in
+-            var leaseKey = lock.leaseContext.map { Data(value: $0.key) } ?? Data()
+-            return leaseKey.withUnsafeMutableBytes {
+-                smb2_open_async_with_oplock_or_lease(
+-                    context, path.canonical, flags,
+-                    lock.lockLevel, lock.leaseState.rawValue,
+-                    !$0.isEmpty ? $0.baseAddress : nil,
+-                    SMB2Client.generic_handler, cbPtr
+-                )
++        let (handle, generation) = try client.withThreadSafeContext { _ -> (OpaquePointer?, UInt64) in
++            let generation = client.handleGeneration
++            let (_, handle) = try client.async_await(dataHandler: OpaquePointer.init) {
++                context, cbPtr -> Int32 in
++                var leaseKey = lock.leaseContext.map { Data(value: $0.key) } ?? Data()
++                return leaseKey.withUnsafeMutableBytes {
++                    smb2_open_async_with_oplock_or_lease(
++                        context, path.canonical, flags,
++                        lock.lockLevel, lock.leaseState.rawValue,
++                        !$0.isEmpty ? $0.baseAddress : nil,
++                        SMB2Client.generic_handler, cbPtr
++                    )
++                }
+             }
++            return (handle, generation)
+         }
+         self.client = client
+-        self.generation = client.handleGeneration
++        self.generation = generation
+         self.handle = handle
+     }
+ 
++    private struct PendingClose: @unchecked Sendable {
++        let client: SMB2Client
++        let handle: smb2fh
++        let generation: UInt64
++    }
++
+     deinit {
+-        _ = try? withValidHandle { _, handle in
+-            try client.async_await { context, cbPtr -> Int32 in
+-                smb2_close_async(context, handle, SMB2Client.generic_handler, cbPtr)
++        // 不在释放线程上等待网络关闭回复；交给后台在仍有效的上下文上异步关闭，
++        // 上下文已失效时直接丢弃（旧 fh 已由 disconnect/abandon 一并释放）。
++        guard let handle else { return }
++        self.handle = nil
++        let pending = PendingClose(client: client, handle: handle, generation: generation)
++        Task.detached(priority: .utility) {
++            try? pending.client.withThreadSafeContext { context in
++                guard pending.client.handleGeneration == pending.generation else { return }
++                _ = smb2_close_async_detached(context, pending.handle)
+             }
+         }
+     }
+ 
+     var fileId: UUID {
+-        .init(uuid: (try? smb2_get_file_id(handle.unwrap()).unwrap().pointee) ?? compound_file_id)
++        (try? withValidHandle { _, handle in
++            try fileIdLocked(handle)
++        }) ?? UUID(uuid: compound_file_id)
+     }
+ 
+     func close() {
+@@ -160,7 +209,9 @@
+             guard let handle else { return }
+             self.handle = nil
+             guard client.handleGeneration == generation else { return }
+-            smb2_close(context, handle)
++            // 队列化异步关闭，不持有上下文锁等待对端回包；fh 在回包或上下文销毁时
++            // 由 libsmb2 的 close_cb 释放。
++            _ = smb2_close_async_detached(context, handle)
+         }
+     }
+ 
+@@ -175,16 +226,19 @@
+     }
+     
+     func setInfo<T>(_ value: T, type: InfoType = .file, infoClass: InfoClass) throws {
+-        try client.async_await_pdu(dataHandler: EmptyReply.init) {
+-            context, cbPtr -> UnsafeMutablePointer<smb2_pdu>? in
+-            var value = value
+-            return withUnsafeMutablePointer(to: &value) { buf in
+-                var req = smb2_set_info_request()
+-                req.file_id = fileId.uuid
+-                req.info_type = type.rawValue
+-                req.file_info_class = infoClass.rawValue
+-                req.input_data = .init(buf)
+-                return smb2_cmd_set_info_async(context, &req, SMB2Client.generic_handler, cbPtr)
++        try withValidHandle { _, handle in
++            let fileId = try fileIdLocked(handle)
++            _ = try client.async_await_pdu(dataHandler: EmptyReply.init) {
++                context, cbPtr -> UnsafeMutablePointer<smb2_pdu>? in
++                var value = value
++                return withUnsafeMutablePointer(to: &value) { buf in
++                    var req = smb2_set_info_request()
++                    req.file_id = fileId.uuid
++                    req.info_type = type.rawValue
++                    req.file_info_class = infoClass.rawValue
++                    req.input_data = .init(buf)
++                    return smb2_cmd_set_info_async(context, &req, SMB2Client.generic_handler, cbPtr)
++                }
+             }
+         }
+     }
+@@ -213,14 +267,15 @@
+     }
+ 
+     func ftruncate(toLength: UInt64) throws {
+-        let handle = try handle.unwrap()
+-        try client.async_await { context, cbPtr -> Int32 in
+-            smb2_ftruncate_async(context, handle, toLength, SMB2Client.generic_handler, cbPtr)
++        try withValidHandle { _, handle in
++            _ = try client.async_await { context, cbPtr -> Int32 in
++                smb2_ftruncate_async(context, handle, toLength, SMB2Client.generic_handler, cbPtr)
++            }
+         }
+     }
+ 
+     var maxReadSize: Int {
+-        (try? Int(client.withThreadSafeContext(smb2_get_max_read_size))) ?? -1
++        (try? withValidHandle { context, _ in Int(smb2_get_max_read_size(context)) }) ?? -1
+     }
+ 
+     /// This value allows softer streaming
+@@ -230,10 +285,11 @@
+ 
+     @discardableResult
+     func lseek(offset: Int64, whence: SeekWhence) throws -> Int64 {
+-        let handle = try handle.unwrap()
+-        let result = smb2_lseek(client.context, handle, offset, whence.rawValue, nil)
+-        try POSIXError.throwIfError(result, description: client.error)
+-        return result
++        try withValidHandle { context, handle in
++            let result = smb2_lseek(context, handle, offset, whence.rawValue, nil)
++            try POSIXError.throwIfError(result, description: client.error)
++            return result
++        }
+     }
+ 
+     func read(length: Int = 0) throws -> Data {
+@@ -276,7 +332,7 @@
+     }
+ 
+     var maxWriteSize: Int {
+-        (try? Int(client.withThreadSafeContext(smb2_get_max_write_size))) ?? -1
++        (try? withValidHandle { context, _ in Int(smb2_get_max_write_size(context)) }) ?? -1
+     }
+ 
+     var optimizedWriteSize: Int {
+@@ -288,16 +344,16 @@
+             data.count <= Int32.max, "Data bigger than Int32.max can't be handled by libsmb2."
+         )
+ 
+-        let handle = try handle.unwrap()
+-        let result = try Data(data).withUnsafeBytes { buffer in
+-            try client.async_await { context, cbPtr -> Int32 in
+-                smb2_write_async(
+-                    context, handle, buffer.baseAddress, .init(buffer.count), SMB2Client.generic_handler, cbPtr
+-                )
++        return try withValidHandle { _, handle in
++            let result = try Data(data).withUnsafeBytes { buffer in
++                try client.async_await { context, cbPtr -> Int32 in
++                    smb2_write_async(
++                        context, handle, buffer.baseAddress, .init(buffer.count), SMB2Client.generic_handler, cbPtr
++                    )
++                }
+             }
++            return Int(result)
+         }
+-
+-        return Int(result)
+     }
+ 
+     func pwrite<DataType: DataProtocol>(data: DataType, offset: UInt64) throws -> Int {
+@@ -305,59 +361,65 @@
+             data.count <= Int32.max, "Data bigger than Int32.max can't be handled by libsmb2."
+         )
+ 
+-        let handle = try handle.unwrap()
+-        let result = try Data(data).withUnsafeBytes { buffer in
+-            try client.async_await { context, cbPtr -> Int32 in
+-                smb2_pwrite_async(
+-                    context, handle, buffer.baseAddress, .init(buffer.count), offset, SMB2Client.generic_handler,
+-                    cbPtr
+-                )
++        return try withValidHandle { _, handle in
++            let result = try Data(data).withUnsafeBytes { buffer in
++                try client.async_await { context, cbPtr -> Int32 in
++                    smb2_pwrite_async(
++                        context, handle, buffer.baseAddress, .init(buffer.count), offset, SMB2Client.generic_handler,
++                        cbPtr
++                    )
++                }
+             }
++            return Int(result)
+         }
+-
+-        return Int(result)
+     }
+ 
+     func fsync() throws {
+-        let handle = try handle.unwrap()
+-        try client.async_await { context, cbPtr -> Int32 in
+-            smb2_fsync_async(context, handle, SMB2Client.generic_handler, cbPtr)
++        try withValidHandle { _, handle in
++            _ = try client.async_await { context, cbPtr -> Int32 in
++                smb2_fsync_async(context, handle, SMB2Client.generic_handler, cbPtr)
++            }
+         }
+     }
+     
+     func flock(_ op: LockOperation) throws {
+-        try client.async_await_pdu { context, dataPtr in
+-            var element = smb2_lock_element(
+-                offset: 0,
+-                length: 0,
+-                flags: op.smb2Flag,
+-                reserved: 0
+-            )
+-            return withUnsafeMutablePointer(to: &element) { element in
+-                var request = smb2_lock_request(
+-                    lock_count: 1,
+-                    lock_sequence_number: 0,
+-                    lock_sequence_index: 0,
+-                    file_id: fileId.uuid,
+-                    locks: element
++        try withValidHandle { _, handle in
++            let fileId = try fileIdLocked(handle)
++            _ = try client.async_await_pdu { context, dataPtr in
++                var element = smb2_lock_element(
++                    offset: 0,
++                    length: 0,
++                    flags: op.smb2Flag,
++                    reserved: 0
+                 )
+-                return smb2_cmd_lock_async(context, &request, SMB2Client.generic_handler, dataPtr)
++                return withUnsafeMutablePointer(to: &element) { element in
++                    var request = smb2_lock_request(
++                        lock_count: 1,
++                        lock_sequence_number: 0,
++                        lock_sequence_index: 0,
++                        file_id: fileId.uuid,
++                        locks: element
++                    )
++                    return smb2_cmd_lock_async(context, &request, SMB2Client.generic_handler, dataPtr)
++                }
+             }
+         }
+     }
+     
+     func changeNotify(for type: SMB2FileChangeType) throws -> [SMB2FileChangeInfo] {
+-        let (_, result) = try client.async_await(dataHandler: [SMB2FileChangeInfo].init) { context, dataPtr in
+-            smb2_notify_change_filehandle_async(
+-                context, handle,
+-                UInt16(type.contains([.recursive]) ? SMB2_CHANGE_NOTIFY_WATCH_TREE : 0),
+-                type.completionFilter,
+-                0,
+-                SMB2Client.generic_handler,
+-                dataPtr
+-            )
++        try withValidHandle { _, handle in
++            let (_, result) = try client.async_await(dataHandler: [SMB2FileChangeInfo].init) { context, dataPtr in
++                smb2_notify_change_filehandle_async(
++                    context, handle,
++                    UInt16(type.contains([.recursive]) ? SMB2_CHANGE_NOTIFY_WATCH_TREE : 0),
++                    type.completionFilter,
++                    0,
++                    SMB2Client.generic_handler,
++                    dataPtr
++                )
++            }
++            return result
+         }
+-        return result
+     }
+ 
+     @discardableResult
+@@ -366,21 +428,24 @@
+     ) throws -> R {
+         defer { withExtendedLifetime(args) {} }
+         var inputBuffer = [UInt8](args)
+-        return try inputBuffer.withUnsafeMutableBytes { buf in
+-            var req = smb2_ioctl_request(
+-                ctl_code: command.rawValue,
+-                file_id: fileId.uuid,
+-                input_offset: 0, input_count: .init(buf.count),
+-                max_input_response: 0,
+-                output_offset: 0, output_count: UInt32(client.maximumTransactionSize),
+-                max_output_response: 65535,
+-                flags: .init(SMB2_0_IOCTL_IS_FSCTL),
+-                input: buf.baseAddress
+-            )
+-            return try client.async_await_pdu(dataHandler: R.init) {
+-                context, cbPtr -> UnsafeMutablePointer<smb2_pdu>? in
+-                smb2_cmd_ioctl_async(context, &req, SMB2Client.generic_handler, cbPtr)
+-            }.data
++        return try withValidHandle { _, handle in
++            let fileId = try fileIdLocked(handle)
++            return try inputBuffer.withUnsafeMutableBytes { buf in
++                var req = smb2_ioctl_request(
++                    ctl_code: command.rawValue,
++                    file_id: fileId.uuid,
++                    input_offset: 0, input_count: .init(buf.count),
++                    max_input_response: 0,
++                    output_offset: 0, output_count: UInt32(client.maximumTransactionSize),
++                    max_output_response: 65535,
++                    flags: .init(SMB2_0_IOCTL_IS_FSCTL),
++                    input: buf.baseAddress
++                )
++                return try client.async_await_pdu(dataHandler: R.init) {
++                    context, cbPtr -> UnsafeMutablePointer<smb2_pdu>? in
++                    smb2_cmd_ioctl_async(context, &req, SMB2Client.generic_handler, cbPtr)
++                }.data
++            }
+         }
+     }
+     
+diff --git a/Dependencies/libsmb2/include/smb2/libsmb2.h b/Dependencies/libsmb2/include/smb2/libsmb2.h
+--- a/Dependencies/libsmb2/include/smb2/libsmb2.h
++++ b/Dependencies/libsmb2/include/smb2/libsmb2.h
+@@ -788,6 +788,14 @@
+  */
+ int smb2_close_async(struct smb2_context *smb2, struct smb2fh *fh,
+                      smb2_command_cb cb, void *cb_data);
++
++/*
++ * Fire-and-forget async close used by callers that must not hold a context
++ * lock waiting for the server reply (e.g. Swift file-handle release paths).
++ * The file handle is freed by libsmb2 when the reply arrives or the context
++ * is destroyed; callers must not use fh afterwards.
++ */
++int smb2_close_async_detached(struct smb2_context *smb2, struct smb2fh *fh);
+ 
+ /*
+  * Sync close()
+diff --git a/Dependencies/libsmb2/lib/libsmb2.c b/Dependencies/libsmb2/lib/libsmb2.c
+--- a/Dependencies/libsmb2/lib/libsmb2.c
++++ b/Dependencies/libsmb2/lib/libsmb2.c
+@@ -166,6 +166,9 @@
+         smb2_file_id file_id;
+         int64_t offset;
+         int64_t end_of_file;
++        /* Set once a close PDU owns this fh; prevents double close and tells
++         * free_all_fhs not to free a handle still referenced by a queued PDU. */
++        int closing;
+ };
+ 
+ void
+@@ -1138,12 +1141,29 @@
+         }
+ 
+         return 0;
++}
++
++static void
++unlink_smb2fh(struct smb2_context *smb2, struct smb2fh *fh)
++{
++        struct smb2fh **pp = &smb2->fhs;
++
++        while (*pp && *pp != fh) {
++                pp = &(*pp)->next;
++        }
++        if (*pp == fh) {
++                *pp = fh->next;
++        }
++        fh->next = NULL;
+ }
+ 
+ static void
+ free_smb2fh(struct smb2_context *smb2, struct smb2fh *fh)
+ {
+-        SMB2_LIST_REMOVE(&smb2->fhs, fh);
++        if (fh == NULL) {
++                return;
++        }
++        unlink_smb2fh(smb2, fh);
+         free(fh);
+ }
+ 
+@@ -1332,6 +1352,10 @@
+         if (fh == NULL) {
+             smb2_set_error(smb2, "File handle was NULL");
+             return -EINVAL;
++        }
++        if (fh->closing) {
++            smb2_set_error(smb2, "File handle is already closing");
++            return -EBUSY;
+         }
+ 
+         fh->cb = cb;
+@@ -1346,12 +1370,34 @@
+                 smb2_set_error(smb2, "Failed to create close command");
+                 return -ENOMEM;
+         }
++        /* The close PDU now owns fh: remove it from smb2->fhs so disconnect /
++         * smb2_free_all_fhs cannot free it before close_cb runs (UAF). If the
++         * context is destroyed first, the PDU shutdown callback frees it. */
++        fh->closing = 1;
++        unlink_smb2fh(smb2, fh);
+         smb2_queue_pdu(smb2, pdu);
+ 
+         return 0;
+ }
+ 
+ static void
++close_detached_cb(struct smb2_context *smb2, int status,
++                  void *command_data, void *private_data)
++{
++        /* close_cb already frees fh after invoking this callback. */
++        (void)smb2;
++        (void)status;
++        (void)command_data;
++        (void)private_data;
++}
++
++int
++smb2_close_async_detached(struct smb2_context *smb2, struct smb2fh *fh)
++{
++        return smb2_close_async(smb2, fh, close_detached_cb, NULL);
++}
++
++static void
+ fsync_cb(struct smb2_context *smb2, int status,
+          void *command_data, void *private_data)
+ {
+diff --git a/Dependencies/libsmb2/lib/libsmb2.syms b/Dependencies/libsmb2/lib/libsmb2.syms
+--- a/Dependencies/libsmb2/lib/libsmb2.syms
++++ b/Dependencies/libsmb2/lib/libsmb2.syms
+@@ -20,6 +20,7 @@
+ smb2_add_compound_pdu
+ smb2_close
+ smb2_close_async
++smb2_close_async_detached
+ smb2_closedir
+ smb2_close_context
+ smb2_cmd_close_async
+diff --git a/Dependencies/libsmb2/lib/socket.c b/Dependencies/libsmb2/lib/socket.c
+--- a/Dependencies/libsmb2/lib/socket.c
++++ b/Dependencies/libsmb2/lib/socket.c
+@@ -1025,6 +1025,19 @@
+ #endif
+ 
+         return setsockopt(sockfd, level, optname, (char *)&value, sizeof(value));
++}
++
++/* Darwin: never terminate the process with SIGPIPE when a stale SMB socket is
++ * written; let writev() return EPIPE so the SMB layer can reconnect cleanly. */
++static void
++set_nosigpipe(t_socket fd)
++{
++#ifdef SO_NOSIGPIPE
++        int value = 1;
++        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, (const void *)&value, sizeof(value));
++#else
++        (void)fd;
++#endif
+ }
+ 
+ static int
+@@ -1076,6 +1089,7 @@
+                                "Errno:%s(%d).", strerror(errno), errno);
+                 return -EIO;
+         }
++        set_nosigpipe(fd);
+ 
+ #ifdef _XBOX
+         if(setsockopt(fd, SOL_SOCKET, 0x5801, (PCSTR)&bBroadcast, sizeof(BOOL) ) != 0 )
+@@ -1310,6 +1324,7 @@
+         if (!SMB2_VALID_SOCKET(fd)) {
+                 return -EIO;
+         }
++        set_nosigpipe(fd);
+ 
+         set_nonblocking(fd);
+         set_tcp_sockopt(fd, TCP_NODELAY, 1);
+@@ -1364,6 +1379,7 @@
+                 clientfd = accept(fd, (struct sockaddr *)&client_addr, &socklen);
+ 
+                 if (clientfd >= 0) {
++                        set_nosigpipe(clientfd);
+                         set_nonblocking(clientfd);
+                         set_tcp_sockopt(clientfd, TCP_NODELAY, 1);
+ #if 0 == CONFIGURE_OPTION_TCP_LINGER
+diff --git a/Dependencies/libsmb2/lib/sync.c b/Dependencies/libsmb2/lib/sync.c
+--- a/Dependencies/libsmb2/lib/sync.c
++++ b/Dependencies/libsmb2/lib/sync.c
+@@ -276,10 +276,10 @@
+ {
+         struct sync_cb_data *cb_data = private_data;
+ 
+-        if (status == SMB2_STATUS_SHUTDOWN) {
+-                return;
+-        }
+-        if (cb_data->status == SMB2_STATUS_CANCELLED) {
++        if (status == SMB2_STATUS_SHUTDOWN
++            || cb_data->status == SMB2_STATUS_CANCELLED) {
++                /* wait_for_reply() 已返回失败；cb_data 在取消路径保留，
++                 * 由迟到的 PDU 回调在这里释放，避免引用已释放内存。 */
+                 free(cb_data);
+                 return;
+         }
+@@ -301,17 +301,19 @@
+ 
+ 	rc = smb2_close_async(smb2, fh, close_cb, cb_data);
+         if (rc < 0) {
+-                goto out;
++                free(cb_data);
++                return rc;
+ 	}
+ 
+ 	rc = wait_for_reply(smb2, cb_data);
+         if (rc < 0) {
++                /* PDU 可能仍在队列中引用 cb_data；标记取消后交给回调释放，
++                 * 不能在这里 free 后立即返回。 */
+                 cb_data->status = SMB2_STATUS_CANCELLED;
+-                goto out;
++                return rc;
+ 	}
+ 
+         rc = cb_data->status;
+- out:
+         free(cb_data);
+ 
+ 	return rc;

@@ -232,6 +232,9 @@ final class LibraryStore {
     @ObservationIgnored nonisolated(unsafe) private var foregroundObserver: NSObjectProtocol?
     /// 退后台时是否由收缩逻辑暂停了预热；只用来区分「后台暂停」与「用户手动暂停」。
     @ObservationIgnored private var prewarmPausedForBackground = false
+    @ObservationIgnored private var inBackgroundForPrewarm = false
+    @ObservationIgnored private var isReleasingForDisconnect = false
+    @ObservationIgnored private var didFinishDisconnect = false
     /// 图片宽高比（宽/高），用于瀑布流单元格高度；按共享命名空间 + 路径缓存。
     @ObservationIgnored private var aspectRatios: [String: CGFloat] = [:]
     @ObservationIgnored private var aspectRatiosDirty = false
@@ -241,6 +244,7 @@ final class LibraryStore {
     @ObservationIgnored private var prefetchingIDs: Set<String> = []
     /// 目录封面：进行中请求、候选缓存、目录枚举缓存与上次选中的内部视频。
     @ObservationIgnored private var folderCoverTasks: [String: Task<UIImage?, Never>] = [:]
+    @ObservationIgnored private var folderCoverTaskTokens: [String: UUID] = [:]
     @ObservationIgnored private var folderCoverCandidatesByPath: [String: [MediaEntry]] = [:]
     @ObservationIgnored private var folderCoverCandidateTimestamps: [String: Date] = [:]
     @ObservationIgnored private var folderCoverSelections: [String: FolderCoverSelection] = [:]
@@ -378,7 +382,12 @@ final class LibraryStore {
 
     /// 删除 SMB 原文件；成功后刷新目录、检索索引与收藏夹。
     func delete(entry: MediaEntry) async throws {
+        let shareNamespace = source.cacheNamespace
         try await source.deleteFile(path: entry.path)
+        guard shareNamespace == source.cacheNamespace else {
+            Log.notice(.app, "删除完成但共享已切换，丢弃旧目录刷新 \(Log.shortPath(entry.path))")
+            return
+        }
         favoriteProvider?.remove(
             host: source.hostName,
             share: source.shareName,
@@ -393,7 +402,12 @@ final class LibraryStore {
             rebuildPhotoCalendar()
             updateIndex(directoryPath: directory, entries: currentEntries)
         }
-        await reloadDirectoryIfNeeded(path: directory)
+        loadGeneration += 1
+        await reloadDirectoryIfNeeded(
+            path: directory,
+            generation: loadGeneration,
+            expectedNamespace: shareNamespace
+        )
         reloadFavorites()
         Log.info(.app, "照片已删除 \(Log.shortPath(entry.path))")
     }
@@ -568,6 +582,95 @@ final class LibraryStore {
         }
     }
 
+    /// 解除 LibraryView 回调闭包对视图/Store 的强引用环；断开连接与视图消失时调用。
+    func clearViewCallbacks() {
+        onPathChanged = nil
+        onShareWillChange = nil
+        onShareChanged = nil
+        onPlaybackRequested = nil
+        onImageGalleryRequested = nil
+    }
+
+    /// 断开连接时同步停止所有任务、取消预热、移除通知观察者并解除回调环。
+    /// 异步的 SMB 断开与侧车收尾在 `finishDisconnect()` 中完成。
+    func prepareForDisconnect() {
+        guard !isReleasingForDisconnect else { return }
+        isReleasingForDisconnect = true
+        loadGeneration += 1
+        indexGeneration &+= 1
+        preparationGeneration += 1
+        preparingPlaybackID = nil
+
+        clearViewCallbacks()
+        cancelThumbnailPrewarm()
+        cancelThumbnailPrefetches()
+        folderCoverTasks.values.forEach { $0.cancel() }
+        folderCoverTasks.removeAll()
+        folderCoverTaskTokens.removeAll()
+        prefetchTasks.values.forEach { $0.cancel() }
+        prefetchTasks.removeAll()
+        prefetchingIDs.removeAll()
+        shareRefreshTask?.cancel()
+        shareRefreshTask = nil
+        shareRefreshToken = nil
+        indexTask?.cancel()
+        indexTask = nil
+        playbackTask?.cancel()
+        playbackTask = nil
+        aspectPersistTask?.cancel()
+        aspectPersistTask = nil
+        folderCoverSelectionPersistTask?.cancel()
+        folderCoverSelectionPersistTask = nil
+        ThumbnailPrewarmBackground.detach(self)
+
+        if let memoryTrimObserver {
+            NotificationCenter.default.removeObserver(memoryTrimObserver)
+            self.memoryTrimObserver = nil
+        }
+        if let foregroundObserver {
+            NotificationCenter.default.removeObserver(foregroundObserver)
+            self.foregroundObserver = nil
+        }
+        imageCache.removeAllObjects()
+        folderCoverCandidatesByPath.removeAll()
+        folderCoverCandidateTimestamps.removeAll()
+        folderCoverDirectoryCache.removeAll()
+        folderCoverDirectoryTimestamps.removeAll()
+        entriesByPath.removeAll()
+        currentEntries = []
+        searchHits = []
+        Log.info(.app, "媒体库会话开始断开 host=\(source.hostName) share=\(source.shareName)")
+    }
+
+    /// 后台任务收尾用：有界等待侧车 flush，超时后继续完成 BGTask，不阻塞系统回收。
+    func flushThumbnailPrewarmBounded(timeout: TimeInterval = 2.0) async {
+        guard let sidecar = thumbnailSidecarCache else { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let box = OneShotContinuation(continuation)
+            Task.detached(priority: .utility) {
+                await sidecar.flush()
+                box.finish()
+            }
+            Task.detached(priority: .utility) {
+                try? await Task.sleep(for: .seconds(timeout))
+                box.finish()
+            }
+        }
+    }
+
+    /// 完成断开：取消缩略图读取、刷出并停用侧车、断开 SMB 会话，随后释放侧车引用。
+    func finishDisconnect() async {
+        if didFinishDisconnect { return }
+        didFinishDisconnect = true
+        await thumbnails.cancelAll()
+        await folderCoverThumbnails.cancelAll()
+        await thumbnailSidecarCache?.deactivateAndFlush()
+        thumbnailSidecarCache = nil
+        await source.disconnect()
+        await source.trimMemoryCaches()
+        Log.info(.app, "媒体库会话已断开 host=\(source.hostName) share=\(source.shareName)")
+    }
+
     /// 缩略图算法/尺寸升级后旧文件可能包含半截图或旧分辨率，首次启动直接清空。
     private static func purgeThumbnailsIfVariantChanged(stores: [ThumbnailStore]) {
         let url = FileManager.default.urls(
@@ -639,10 +742,20 @@ final class LibraryStore {
         guard !isSwitchingShare else { return false }
         isSwitchingShare = true
         defer { isSwitchingShare = false }
+        loadGeneration += 1
         onShareWillChange?()
         // 旧共享的侧车索引/缩略图写入必须先停干净，再切 SMB 会话；
         // 否则切换瞬间仍在飞的写入会落到新共享，造成“索引有记录但文件不在”。
         cancelThumbnailPrewarm()
+        cancelThumbnailPrefetches()
+        folderCoverTasks.values.forEach { $0.cancel() }
+        folderCoverTasks.removeAll()
+        folderCoverTaskTokens.removeAll()
+        folderCoverCandidatesByPath.removeAll()
+        folderCoverCandidateTimestamps.removeAll()
+        folderCoverDirectoryCache.removeAll()
+        folderCoverDirectoryTimestamps.removeAll()
+        imageCache.removeAllObjects()
         await thumbnails.cancelAll()
         await folderCoverThumbnails.cancelAll()
         await thumbnailSidecarCache?.deactivateAndFlush()
@@ -654,7 +767,6 @@ final class LibraryStore {
                 SharedThumbnailCache(provider: $0)
             }
             presentation.navigation.changeShare(target)
-            loadGeneration += 1
             indexTask?.cancel()
             indexTask = nil
             indexGeneration &+= 1
@@ -707,6 +819,7 @@ final class LibraryStore {
 
         if let cached = entriesByPath[requestedPath] {
             await mergeSidecarAspects()
+            guard generation == loadGeneration, requestedPath == currentPath else { return }
             currentEntries = cached
             rebuildPhotoCalendar()
             startThumbnailPrewarmIfNeeded()
@@ -724,6 +837,7 @@ final class LibraryStore {
             let entries = try await source.listDirectory(path: requestedPath)
             guard generation == loadGeneration, requestedPath == currentPath else { return }
             await mergeSidecarAspects()
+            guard generation == loadGeneration, requestedPath == currentPath else { return }
             entriesByPath[requestedPath] = entries
             currentEntries = entries
             rebuildPhotoCalendar()
@@ -765,30 +879,56 @@ final class LibraryStore {
 
     /// 覆盖远端图片后更新本地列表与检索索引。
     func overwriteImage(path: String, data: Data, modified: Date?) async throws {
+        let shareNamespace = source.cacheNamespace
         try await source.overwriteImage(path: path, data: data, modified: modified)
-        await reloadDirectoryIfNeeded(path: (path as NSString).deletingLastPathComponent)
+        guard shareNamespace == source.cacheNamespace else {
+            Log.notice(.app, "覆盖写入完成但共享已切换，丢弃旧目录刷新 \(Log.shortPath(path))")
+            return
+        }
+        loadGeneration += 1
+        await reloadDirectoryIfNeeded(
+            path: (path as NSString).deletingLastPathComponent,
+            generation: loadGeneration,
+            expectedNamespace: shareNamespace
+        )
     }
 
     /// 同步完成、取消或中断后刷新目标目录缓存；当前就在目标目录时网格与日历会就地更新。
     func refreshDirectoryAfterPhotoSync(path: String) async {
         // 让仍在飞的目录加载失效，避免它用同步前的空列表覆盖刚上传的结果。
         loadGeneration += 1
+        let generation = loadGeneration
+        let expectedNamespace = source.cacheNamespace
         entriesByPath.removeValue(forKey: path)
-        await reloadDirectoryIfNeeded(path: path)
+        await reloadDirectoryIfNeeded(
+            path: path,
+            generation: generation,
+            expectedNamespace: expectedNamespace
+        )
     }
 
-    private func reloadDirectoryIfNeeded(path: String) async {
+    private func reloadDirectoryIfNeeded(
+        path: String,
+        generation: Int,
+        expectedNamespace: String
+    ) async {
+        guard generation == loadGeneration, expectedNamespace == source.cacheNamespace else { return }
         do {
             let entries = try await source.listDirectory(path: path)
+            guard generation == loadGeneration,
+                  expectedNamespace == source.cacheNamespace,
+                  !isReleasingForDisconnect else { return }
             entriesByPath[path] = entries
             if path == currentPath {
                 await mergeSidecarAspects()
+                guard generation == loadGeneration, expectedNamespace == source.cacheNamespace else { return }
                 currentEntries = entries
                 rebuildPhotoCalendar()
                 startThumbnailPrewarmIfNeeded()
             }
             updateIndex(directoryPath: path, entries: entries)
         } catch {
+            guard generation == loadGeneration, expectedNamespace == source.cacheNamespace else { return }
             Log.error(
                 .app,
                 "刷新覆盖后的目录失败 \(Log.shortPath(path.isEmpty ? "/" : path)) \(error.localizedDescription)"
@@ -986,7 +1126,8 @@ final class LibraryStore {
         }
 
         for share in shares {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, generation == indexGeneration,
+                  source.shareName == currentShare else { return }
             guard !attemptedSearchShares.contains(share) else { continue }
 
             let result: (completed: Bool, truncated: Bool)
@@ -1000,6 +1141,8 @@ final class LibraryStore {
                 result = await indexRemoteShare(share, source: indexSource)
                 await indexSource.disconnect()
             }
+            guard !Task.isCancelled, generation == indexGeneration,
+                  source.shareName == currentShare else { return }
 
             if result.truncated {
                 indexTruncated = true
@@ -1281,10 +1424,13 @@ final class LibraryStore {
         persistLocalCache: Bool = true
     ) async -> UIImage? {
         guard entry.kind == .video || entry.kind == .image else { return nil }
+        let generation = loadGeneration
+        let namespace = thumbnailNamespace
         let key = thumbnailCacheKey(for: entry)
         if let cached = imageCache.object(forKey: key) {
             if ensureSidecar, let sidecar = thumbnailSidecarCache {
                 await storeSidecarIfNeeded(image: cached, entry: entry, sidecar: sidecar)
+                guard generation == loadGeneration, namespace == thumbnailNamespace else { return nil }
             }
             return cached
         }
@@ -1296,7 +1442,6 @@ final class LibraryStore {
         } else {
             contentKind = .video
         }
-        let namespace = thumbnailNamespace
         let outcome = await withTaskCancellationHandler {
             await thumbnails.thumbnail(
                 path: entry.path,
@@ -1322,18 +1467,25 @@ final class LibraryStore {
         guard let outcome else {
             return nil
         }
+        guard generation == loadGeneration,
+              namespace == thumbnailNamespace,
+              !isReleasingForDisconnect else { return nil }
         // 图片头解析与 JPEG/HEIC 预解码放到后台，避免滚动时多个封面在主线程解码造成卡顿。
         let data = outcome.data
         let decoded = await Task.detached(priority: .userInitiated) {
             DecodedThumbnail(data: data)
         }.value
-        guard let image = decoded.image else { return nil }
+        guard generation == loadGeneration,
+              namespace == thumbnailNamespace,
+              !isReleasingForDisconnect,
+              let image = decoded.image else { return nil }
         if cacheInMemory {
             imageCache.setObject(image, forKey: key, cost: Self.decodedImageCost(image, fallback: outcome.data.count))
         }
         if ensureSidecar, let sidecar = thumbnailSidecarCache {
             // 本地磁盘缓存命中时 ThumbnailService 不会再写侧车；这里补一次。
             await storeSidecarIfNeeded(image: image, entry: entry, sidecar: sidecar)
+            guard generation == loadGeneration, namespace == thumbnailNamespace else { return nil }
         }
         return image
     }
@@ -1353,16 +1505,28 @@ final class LibraryStore {
     /// 进入目录后提前生成可见子目录的封面，第二次进入时首屏直接命中缓存。
     private func scheduleFolderCoverPrefetch() {
         folderCoverPrefetchTask?.cancel()
+        guard !inBackgroundForPrewarm else {
+            folderCoverPrefetchTask = nil
+            return
+        }
         let directories = Array(currentEntries.filter(\.isDirectory).prefix(12))
         guard !directories.isEmpty else {
             folderCoverPrefetchTask = nil
             return
         }
+        let generation = loadGeneration
+        let namespace = source.cacheNamespace
         folderCoverPrefetchTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(500))
-            guard !Task.isCancelled, let self else { return }
+            guard !Task.isCancelled, let self,
+                  generation == self.loadGeneration,
+                  namespace == self.source.cacheNamespace,
+                  !self.inBackgroundForPrewarm else { return }
             for directory in directories {
                 if Task.isCancelled { return }
+                guard generation == self.loadGeneration,
+                      namespace == self.source.cacheNamespace,
+                      !self.inBackgroundForPrewarm else { return }
                 // 滚动时让路，停止后继续，避免目录封面和可见视频抢带宽。
                 while self.gridIsScrolling, !Task.isCancelled {
                     try? await Task.sleep(for: .milliseconds(250))
@@ -1376,6 +1540,8 @@ final class LibraryStore {
     /// 目录封面：取内部视频的中间帧。无视频或全部失败时返回 nil，由界面回退文件夹图标。
     func folderCover(for entry: MediaEntry) async -> UIImage? {
         guard entry.isDirectory else { return nil }
+        let generation = loadGeneration
+        let sourceNamespace = source.cacheNamespace
         let folderPath = entry.path
         // 跨启动快速路径：上次选中的内部视频已持久化，直接计算缓存键读本地封面，
         // 完全不枚举 SMB 目录；只有缓存文件被淘汰时才重新解析候选。
@@ -1392,10 +1558,12 @@ final class LibraryStore {
                 modified: selected.modified,
                 namespace: namespace
             ) {
+                guard generation == loadGeneration, sourceNamespace == source.cacheNamespace else { return nil }
                 let decoded = await Task.detached(priority: .utility) {
                     DecodedThumbnail(data: data)
                 }.value
-                if Task.isCancelled { return nil }
+                guard !Task.isCancelled, generation == loadGeneration,
+                      sourceNamespace == source.cacheNamespace else { return nil }
                 if let image = decoded.image {
                     imageCache.setObject(image, forKey: key, cost: Self.decodedImageCost(image, fallback: data.count))
                     Log.debug(
@@ -1421,20 +1589,29 @@ final class LibraryStore {
             guard !Task.isCancelled else { return nil }
             return await self.generateFolderCover(for: entry)
         }
+        let token = UUID()
         folderCoverTasks[folderPath] = task
+        folderCoverTaskTokens[folderPath] = token
         let image = await withTaskCancellationHandler {
             await task.value
         } onCancel: {
             task.cancel()
         }
-        folderCoverTasks[folderPath] = nil
+        if folderCoverTaskTokens[folderPath] == token {
+            folderCoverTasks[folderPath] = nil
+            folderCoverTaskTokens[folderPath] = nil
+        }
+        guard generation == loadGeneration, sourceNamespace == source.cacheNamespace else { return nil }
         return image
     }
 
     private func generateFolderCover(for entry: MediaEntry) async -> UIImage? {
         let folderPath = entry.path
+        let generation = loadGeneration
+        let sourceNamespace = source.cacheNamespace
         let candidates = await folderCoverCandidates(for: folderPath)
-        guard !Task.isCancelled else { return nil }
+        guard !Task.isCancelled, generation == loadGeneration,
+              sourceNamespace == source.cacheNamespace else { return nil }
         guard !candidates.isEmpty else {
             Log.debug(.thumbnail, "目录封面跳过：没有内部视频 \(Log.shortPath(folderPath))")
             return nil
@@ -1470,13 +1647,16 @@ final class LibraryStore {
                     )
                 }
             }
-            guard !Task.isCancelled else { return nil }
+            guard !Task.isCancelled, generation == loadGeneration,
+                  sourceNamespace == source.cacheNamespace else { return nil }
             guard let outcome else { continue }
 
             let decoded = await Task.detached(priority: .utility) {
                 DecodedThumbnail(data: outcome.data)
             }.value
-            guard !Task.isCancelled, let image = decoded.image else { continue }
+            guard !Task.isCancelled, generation == loadGeneration,
+                  sourceNamespace == source.cacheNamespace,
+                  let image = decoded.image else { continue }
             imageCache.setObject(image, forKey: key, cost: Self.decodedImageCost(image, fallback: outcome.data.count))
             Log.debug(
                 .thumbnail,
@@ -1492,12 +1672,15 @@ final class LibraryStore {
     /// 直接子视频优先；没有时最多向下两层、扫描 4 个子目录，每个目录最多 3 个候选。
     /// 候选缓存 30 秒，过期后重新枚举以发现内部视频变化。
     private func folderCoverCandidates(for folderPath: String) async -> [MediaEntry] {
+        let generation = loadGeneration
+        let namespace = source.cacheNamespace
         if let cached = folderCoverCandidatesByPath[folderPath],
            let resolvedAt = folderCoverCandidateTimestamps[folderPath],
            Date().timeIntervalSince(resolvedAt) < 30 {
             return cached
         }
         let entries = await folderCoverEntries(for: folderPath)
+        guard generation == loadGeneration, namespace == source.cacheNamespace else { return [] }
         var candidates = sortedVideos(in: entries)
 
         if candidates.isEmpty {
@@ -1508,6 +1691,7 @@ final class LibraryStore {
             for subdirectory in subdirectories {
                 if Task.isCancelled { return [] }
                 let subEntries = await folderCoverEntries(for: subdirectory.path)
+                guard generation == loadGeneration, namespace == source.cacheNamespace else { return [] }
                 if let first = sortedVideos(in: subEntries).first {
                     candidates.append(first)
                 }
@@ -1516,6 +1700,7 @@ final class LibraryStore {
         }
 
         let limited = Array(candidates.prefix(3))
+        guard generation == loadGeneration, namespace == source.cacheNamespace else { return [] }
         folderCoverCandidatesByPath[folderPath] = limited
         folderCoverCandidateTimestamps[folderPath] = Date()
         rememberFolderCoverSelection(folderPath: folderPath, video: limited.first)
@@ -1560,9 +1745,12 @@ final class LibraryStore {
             folderCoverDirectoryTimestamps[path] = Date()
             return cached
         }
+        let generation = loadGeneration
+        let namespace = source.cacheNamespace
         do {
             Log.debug(.thumbnail, "目录封面枚举 \(Log.shortPath(path))")
             let entries = try await source.listDirectory(path: path)
+            guard generation == loadGeneration, namespace == source.cacheNamespace else { return [] }
             folderCoverDirectoryCache[path] = entries
             folderCoverDirectoryTimestamps[path] = Date()
             return entries
@@ -1571,6 +1759,7 @@ final class LibraryStore {
                 .thumbnail,
                 "目录封面枚举失败 \(Log.shortPath(path)) \(error.localizedDescription)"
             )
+            guard generation == loadGeneration, namespace == source.cacheNamespace else { return [] }
             folderCoverDirectoryCache[path] = []
             folderCoverDirectoryTimestamps[path] = Date()
             return []
@@ -1608,10 +1797,19 @@ final class LibraryStore {
 
             prefetchingIDs.insert(entry.id)
             scheduled += 1
+            let generation = loadGeneration
+            let namespace = thumbnailNamespace
             let task = Task { [weak self] in
                 // 先让可见单元格进入缩略图并发队列，再启动预取。
                 try? await Task.sleep(for: .milliseconds(250))
-                guard !Task.isCancelled, let self else { return }
+                guard !Task.isCancelled, let self,
+                      generation == self.loadGeneration,
+                      namespace == self.thumbnailNamespace,
+                      !self.inBackgroundForPrewarm else {
+                    self?.prefetchingIDs.remove(entry.id)
+                    self?.prefetchTasks[entry.id] = nil
+                    return
+                }
                 _ = await self.thumbnail(for: entry)
                 self.prefetchingIDs.remove(entry.id)
                 self.prefetchTasks[entry.id] = nil
@@ -1642,11 +1840,14 @@ final class LibraryStore {
         entry: MediaEntry,
         sidecar: SharedThumbnailCache
     ) async {
+        let generation = loadGeneration
+        let namespace = thumbnailNamespace
         let exists = await sidecar.hasThumbnail(
             path: entry.path,
             size: entry.size,
             modified: entry.modified
         )
+        guard generation == loadGeneration, namespace == thumbnailNamespace else { return }
         if exists { return }
         let width = Int(image.size.width * image.scale)
         let height = Int(image.size.height * image.scale)
@@ -1655,7 +1856,10 @@ final class LibraryStore {
         let encoded = await Task.detached(priority: .utility) {
             SidecarJPEG(image: image)
         }.value
-        guard let data = encoded.data else { return }
+        guard generation == loadGeneration,
+              namespace == thumbnailNamespace,
+              !isReleasingForDisconnect,
+              let data = encoded.data else { return }
         await sidecar.store(
             thumbnailData: data,
             width: width,
@@ -1724,7 +1928,7 @@ final class LibraryStore {
     }
 
     func startThumbnailPrewarmIfNeeded() {
-        guard !prewarmSuspended else {
+        guard !prewarmSuspended, !inBackgroundForPrewarm, !isReleasingForDisconnect else {
             prewarmDeferred = true
             return
         }
@@ -1734,16 +1938,30 @@ final class LibraryStore {
             return
         }
         prewarmTask?.cancel()
+        let generation = loadGeneration
+        let namespace = source.cacheNamespace
+        let directoryPath = currentPath
         prewarmTask = Task { [weak self] in
             // 先让首屏可见封面抢到 SMB，再开始全量队列。
             try? await Task.sleep(for: .milliseconds(600))
             guard !Task.isCancelled, let self else { return }
-            guard !self.prewarmSuspended else {
+            guard generation == self.loadGeneration,
+                  namespace == self.source.cacheNamespace,
+                  self.currentPath == directoryPath,
+                  !self.isReleasingForDisconnect else { return }
+            guard !self.prewarmSuspended, !self.inBackgroundForPrewarm else {
                 self.prewarmDeferred = true
                 return
             }
             let available = await sidecar.isAvailable
             let writable = await sidecar.isWritable
+            guard generation == self.loadGeneration,
+                  namespace == self.source.cacheNamespace,
+                  self.currentPath == directoryPath,
+                  !self.prewarmSuspended,
+                  !self.inBackgroundForPrewarm else {
+                return
+            }
             guard available, writable else {
                 Log.debug(
                     .thumbnail,
@@ -1752,7 +1970,6 @@ final class LibraryStore {
                 return
             }
 
-            let directoryPath = self.currentPath
             let entries = self.currentEntries.filter {
                 $0.kind == .image || $0.kind == .video
             }
@@ -1761,6 +1978,10 @@ final class LibraryStore {
             // 旧实现按路径前缀删，进入根目录时会把所有子目录的侧车索引一起清掉。
             // 即使当前目录没有图片/视频，也要清理，才能修复历史版本串共享留下的索引。
             let known = await sidecar.entries()
+            guard generation == self.loadGeneration,
+                  namespace == self.source.cacheNamespace,
+                  self.currentPath == directoryPath,
+                  !self.inBackgroundForPrewarm else { return }
             let currentPaths = Set(entries.map(\.path))
             let stalePaths = known.keys
                 .filter {
@@ -1775,6 +1996,10 @@ final class LibraryStore {
                         + "目录=\(Log.shortPath(directoryPath))"
                 )
                 await sidecar.remove(paths: stalePaths)
+                guard generation == self.loadGeneration,
+                      namespace == self.source.cacheNamespace,
+                      self.currentPath == directoryPath,
+                      !self.inBackgroundForPrewarm else { return }
             }
 
             guard !entries.isEmpty else { return }
@@ -1792,7 +2017,11 @@ final class LibraryStore {
                 }
             }
 
-            guard !Task.isCancelled, self.currentPath == directoryPath else {
+            guard !Task.isCancelled,
+                  generation == self.loadGeneration,
+                  namespace == self.source.cacheNamespace,
+                  self.currentPath == directoryPath,
+                  !self.inBackgroundForPrewarm else {
                 return
             }
             guard !missing.isEmpty else {
@@ -2171,14 +2400,22 @@ final class LibraryStore {
     }
 
     private func discoverExternalSubtitles(for entry: MediaEntry) async -> [SubtitleTrack] {
+        let generation = loadGeneration
+        let namespace = source.cacheNamespace
         do {
             let all = try await source.listAllEntries(path: entry.directoryPath)
+            guard !Task.isCancelled, generation == loadGeneration,
+                  namespace == source.cacheNamespace else { return [] }
             var filesByDirectory: [String: [String]] = [
                 "": all.filter { !$0.isDirectory }.map(\.name)
             ]
             for directory in all where directory.isDirectory
                 && SubtitleDiscovery.isSubtitleDirectory(directory.name) {
+                guard !Task.isCancelled, generation == loadGeneration,
+                      namespace == source.cacheNamespace else { return [] }
                 let children = try await source.listAllEntries(path: directory.path)
+                guard !Task.isCancelled, generation == loadGeneration,
+                      namespace == source.cacheNamespace else { return [] }
                 filesByDirectory[directory.name] = children
                     .filter { !$0.isDirectory }
                     .map(\.name)
@@ -2259,12 +2496,19 @@ final class LibraryStore {
         // 后台继续预热只会把刚清掉的封面缓存重新填满；回前台时由
         // `resumeThumbnailPrewarmAfterBackground()` 恢复，BGTask 也会自行 resume。
         if reason == .didEnterBackground {
+            inBackgroundForPrewarm = true
             prewarmPausedForBackground = prewarmController?.isPaused == false
             pauseThumbnailPrewarm()
+            if prewarmController == nil, let pending = prewarmTask {
+                pending.cancel()
+                prewarmTask = nil
+                prewarmDeferred = true
+            }
         }
         imageCache.removeAllObjects()
         folderCoverTasks.values.forEach { $0.cancel() }
         folderCoverTasks.removeAll()
+        folderCoverTaskTokens.removeAll()
         folderCoverCandidatesByPath.removeAll()
         folderCoverCandidateTimestamps.removeAll()
         folderCoverDirectoryCache.removeAll()
@@ -2285,9 +2529,16 @@ final class LibraryStore {
 
     /// 回前台时把退后台期间暂停的预热恢复起来；用户手动暂停的状态不受影响。
     private func resumeThumbnailPrewarmAfterBackground() {
-        guard prewarmPausedForBackground else { return }
+        inBackgroundForPrewarm = false
+        let shouldResumeController = prewarmPausedForBackground
         prewarmPausedForBackground = false
-        resumeThumbnailPrewarm()
+        if shouldResumeController {
+            resumeThumbnailPrewarm()
+        }
+        if prewarmDeferred {
+            prewarmDeferred = false
+            startThumbnailPrewarmIfNeeded()
+        }
     }
 
     func displayTitle(for entry: MediaEntry) -> String {
@@ -2343,5 +2594,23 @@ final class LibraryStore {
             return "第 \(formatted) 集 · \(size)"
         }
         return size
+    }
+}
+
+/// 多次触发只 resume 一次的 continuation 盒（BGTask 有界 flush 用）。
+private final class OneShotContinuation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Void, Never>?
+
+    init(_ continuation: CheckedContinuation<Void, Never>) {
+        self.continuation = continuation
+    }
+
+    func finish() {
+        lock.lock()
+        let continuation = self.continuation
+        self.continuation = nil
+        lock.unlock()
+        continuation?.resume()
     }
 }

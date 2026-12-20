@@ -233,11 +233,24 @@ actor SMBLibrarySource: LibrarySource {
         let target = share.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         guard !target.isEmpty, target != shareNameValue else { return }
         try await ensureConnected()
-        try await client.changeShare(target)
-        shareNameValue = target
-        // 缓存只按路径分键；切换共享后旧共享的目录条目会按相同路径被误命中。
-        rawEntryCache.removeAll()
-        Log.info(.smb, "媒体库切换共享 host=\(hostNameValue) share=\(target)")
+        do {
+            try await client.changeShare(target)
+            shareNameValue = target
+            connected = true
+            // 缓存只按路径分键；切换共享后旧共享的目录条目会按相同路径被误命中。
+            rawEntryCache.removeAll()
+            Log.info(.smb, "媒体库切换共享 host=\(hostNameValue) share=\(target)")
+        } catch {
+            // 客户端回退原共享也失败时同步标记断开，下一次请求可按保存凭据重新连接。
+            connected = await client.isSessionReady()
+            rawEntryCache.removeAll()
+            Log.error(
+                .smb,
+                "切换共享失败 host=\(hostNameValue) target=\(target) "
+                    + "recoverableSession=\(connected) \(error.localizedDescription)"
+            )
+            throw error
+        }
     }
 
     /// 冷启动自动恢复时先显式连接，成功后再进入媒体库，失败则回到连接页。
@@ -332,15 +345,31 @@ actor SMBLibrarySource: LibrarySource {
     }
 
     private func ensureConnected() async throws {
-        guard !connected else { return }
-        guard let credentials else { throw SMBConnectionError.notConnected }
-        try await client.connect(
-            host: credentials.host,
-            user: credentials.user,
-            password: credentials.password,
-            share: credentials.share
-        )
-        connected = true
+        if connected {
+            if await client.isSessionReady() { return }
+            if case .failed = await client.currentState() {
+                // 明确失败态才需要重建；reconnecting/idle 交给 SMBClient 内部单飞重连。
+                connected = false
+            } else {
+                return
+            }
+        }
+        if let credentials {
+            try await client.connect(
+                host: credentials.host,
+                user: credentials.user,
+                password: credentials.password,
+                share: credentials.share
+            )
+            connected = true
+            return
+        }
+        // 连接页复用的客户端仍保留会话凭据：让 SMBClient 的请求路径触发单飞重连。
+        if await client.hasStoredSession() {
+            connected = true
+            return
+        }
+        throw SMBConnectionError.notConnected
     }
 }
 

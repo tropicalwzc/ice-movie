@@ -189,54 +189,61 @@ struct PhotoKitLibraryClient: PhotoLibraryClient {
         options.isNetworkAccessAllowed = true
         options.isSynchronous = false
 
-        return try await withCheckedThrowingContinuation { continuation in
-            let box = ExportContinuationBox(continuation)
-            PHImageManager.default().requestImageDataAndOrientation(
-                for: asset,
-                options: options
-            ) { data, uniformTypeIdentifier, _, info in
-                let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) == true
-                if degraded { return }
+        try Task.checkCancellation()
+        let box = ExportContinuationBox()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<PhotoExport, Error>) in
+                box.attach(continuation)
+                let requestID = PHImageManager.default().requestImageDataAndOrientation(
+                    for: asset,
+                    options: options
+                ) { data, uniformTypeIdentifier, _, info in
+                    let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) == true
+                    if degraded { return }
 
-                if let data, !data.isEmpty {
-                    let bytes = Int64(data.count)
-                    guard bytes <= Self.maxImageBytes else {
-                        box.resume(.failure(PhotoLibraryClientError.tooLarge(bytes)))
+                    if let data, !data.isEmpty {
+                        let bytes = Int64(data.count)
+                        guard bytes <= Self.maxImageBytes else {
+                            box.resume(.failure(PhotoLibraryClientError.tooLarge(bytes)))
+                            return
+                        }
+                        box.resume(
+                            .success(
+                                PhotoExport(
+                                    still: PhotoResource(
+                                        data: data,
+                                        uniformTypeIdentifier: uniformTypeIdentifier,
+                                        originalFilename: nil
+                                    ),
+                                    motion: nil
+                                )
+                            )
+                        )
+                        return
+                    }
+
+                    if let error = info?[PHImageErrorKey] as? Error {
+                        box.resume(
+                            .failure(
+                                PhotoLibraryClientError.exportFailed(error.localizedDescription)
+                            )
+                        )
+                        return
+                    }
+                    if (info?[PHImageCancelledKey] as? Bool) == true {
+                        box.resume(.failure(PhotoLibraryClientError.cancelled))
                         return
                     }
                     box.resume(
-                        .success(
-                            PhotoExport(
-                                still: PhotoResource(
-                                    data: data,
-                                    uniformTypeIdentifier: uniformTypeIdentifier,
-                                    originalFilename: nil
-                                ),
-                                motion: nil
-                            )
-                        )
-                    )
-                    return
-                }
-
-                if let error = info?[PHImageErrorKey] as? Error {
-                    box.resume(
                         .failure(
-                            PhotoLibraryClientError.exportFailed(error.localizedDescription)
+                            PhotoLibraryClientError.exportFailed("系统相册没有返回图片数据")
                         )
                     )
-                    return
                 }
-                if (info?[PHImageCancelledKey] as? Bool) == true {
-                    box.resume(.failure(PhotoLibraryClientError.cancelled))
-                    return
-                }
-                box.resume(
-                    .failure(
-                        PhotoLibraryClientError.exportFailed("系统相册没有返回图片数据")
-                    )
-                )
+                box.setRequestID(requestID)
             }
+        } onCancel: {
+            box.cancel()
         }
     }
 
@@ -279,19 +286,53 @@ private struct AssetBox: @unchecked Sendable {
 private final class ExportContinuationBox: @unchecked Sendable {
     private let lock = NSLock()
     private var continuation: CheckedContinuation<PhotoExport, Error>?
+    private var requestID: PHImageRequestID?
+    private var cancelled = false
 
-    init(_ continuation: CheckedContinuation<PhotoExport, Error>) {
-        self.continuation = continuation
+    func attach(_ continuation: CheckedContinuation<PhotoExport, Error>) {
+        let alreadyCancelled: Bool = lock.withLock {
+            if cancelled { return true }
+            self.continuation = continuation
+            return false
+        }
+        if alreadyCancelled {
+            continuation.resume(throwing: PhotoLibraryClientError.cancelled)
+        }
+    }
+
+    func setRequestID(_ id: PHImageRequestID) {
+        let shouldCancel: Bool = lock.withLock {
+            if cancelled { return true }
+            requestID = id
+            return false
+        }
+        if shouldCancel {
+            PHImageManager.default().cancelImageRequest(id)
+        }
+    }
+
+    func cancel() {
+        let state: (CheckedContinuation<PhotoExport, Error>?, PHImageRequestID?) = lock.withLock {
+            cancelled = true
+            let continuation = self.continuation
+            self.continuation = nil
+            let id = requestID
+            requestID = nil
+            return (continuation, id)
+        }
+        if let id = state.1 {
+            PHImageManager.default().cancelImageRequest(id)
+        }
+        state.0?.resume(throwing: PhotoLibraryClientError.cancelled)
     }
 
     func resume(_ result: Result<PhotoExport, Error>) {
-        lock.lock()
-        guard let continuation else {
-            lock.unlock()
-            return
+        let continuation: CheckedContinuation<PhotoExport, Error>? = lock.withLock {
+            guard let continuation = self.continuation else { return nil }
+            self.continuation = nil
+            requestID = nil
+            return continuation
         }
-        self.continuation = nil
-        lock.unlock()
-        continuation.resume(with: result)
+        continuation?.resume(with: result)
     }
 }

@@ -339,6 +339,7 @@ public enum DemuxProbe {
 
         while av_read_frame(format, packet) >= 0 {
             defer { av_packet_unref(packet) }
+            if Task.isCancelled { throw CancellationError() }
             guard packet.pointee.stream_index == videoIndex else { continue }
             readPackets += 1
 

@@ -22,22 +22,66 @@ public final class PictureInPictureCoordinator: NSObject {
     private weak var layer: AVSampleBufferDisplayLayer?
     private var controller: AVPictureInPictureController?
 
+    private final class WeakCoordinator {
+        weak var value: PictureInPictureCoordinator?
+        init(_ value: PictureInPictureCoordinator) { self.value = value }
+    }
+
+    private static var registry: [WeakCoordinator] = []
+
     public init(engine: PlaybackEngine) {
         self.engine = engine
         self.isSupported = AVPictureInPictureController.isPictureInPictureSupported()
         super.init()
-        Log.info(.render, "画中画支持=\(isSupported)")
+        Log.debug(.render, "画中画支持=\(isSupported)")
+    }
+
+    /// 关闭播放/切换文件时立即解绑该引擎关联的全部画中画控制器，
+    /// 不等待可能被系统延迟 dismiss 的 SwiftUI 视图 onDisappear。
+    public static func teardownAll(for engine: PlaybackEngine) {
+        registry.removeAll { $0.value == nil }
+        let matches = registry.compactMap(\.value).filter { $0.engine === engine }
+        for coordinator in matches {
+            coordinator.teardown()
+        }
+        registry.removeAll { box in
+            guard let value = box.value else { return true }
+            return value.engine === engine
+        }
     }
 
     deinit {
         // 协调器强持有 engine；若它不释放，切文件时每个会话都会连带泄漏引擎。
-        Log.info(.render, "画中画协调器释放")
+        Log.debug(.render, "画中画协调器释放")
     }
 
     /// 显示层创建后调用。控制器在第一次绑定后创建，之后由系统在退后台时自动进入。
     public func bind(layer: AVSampleBufferDisplayLayer) {
-        self.layer = layer
+        if !PictureInPictureCoordinator.registry.contains(where: { $0.value === self }) {
+            PictureInPictureCoordinator.registry.removeAll { $0.value == nil }
+            PictureInPictureCoordinator.registry.append(WeakCoordinator(self))
+        }
+        if self.layer !== layer {
+            // 切换显示层（旋转重建/全屏切换）必须先拆掉旧控制器与 ContentSource，
+            // 否则旧显示层与解码会话会被继续强持有。
+            destroyController()
+            self.layer = layer
+        }
         createControllerIfNeeded()
+    }
+
+    /// 拆除控制器与 ContentSource；清 delegate 阻止迟到回调进入旧会话。
+    private func destroyController() {
+        let previous = controller
+        controller = nil
+        previous?.delegate = nil
+        // 覆盖 active 与 starting 等非 active 状态：即使尚未 active 也请求停止。
+        previous?.stopPictureInPicture()
+        if isActive {
+            isActive = false
+            engine?.setPictureInPictureActive(false)
+            onStateChange?(false)
+        }
     }
 
     /// 播放页消失时调用：释放控制器与显示层引用。
@@ -47,11 +91,11 @@ public final class PictureInPictureCoordinator: NSObject {
     /// 不主动拆掉的话每切一个文件就多压一个 VideoToolbox 解码会话在进程里，
     /// 累积到第 8 个左右，10-bit H.264（软解路径）就会开始持续解码失败。
     public func teardown() {
-        if controller?.isPictureInPictureActive == true {
-            controller?.stopPictureInPicture()
-        }
-        controller = nil
+        destroyController()
         layer = nil
+        PictureInPictureCoordinator.registry.removeAll { box in
+            box.value == nil || box.value === self
+        }
         engine?.setPictureInPictureActive(false)
         engine?.setPictureInPictureArmed(false)
     }
@@ -70,11 +114,7 @@ public final class PictureInPictureCoordinator: NSObject {
             controller?.canStartPictureInPictureAutomaticallyFromInline = true
             engine?.setPictureInPictureArmed(controller != nil)
         } else {
-            if controller?.isPictureInPictureActive == true {
-                controller?.stopPictureInPicture()
-            }
-            controller?.delegate = nil
-            controller = nil
+            destroyController()
             engine?.setPictureInPictureActive(false)
             engine?.setPictureInPictureArmed(false)
         }
@@ -131,10 +171,8 @@ extension PictureInPictureCoordinator: AVPictureInPictureSampleBufferPlaybackDel
     /// 「回前台闪退」同一类崩溃。因此统一声明为 nonisolated：能同步返回的
     /// 方法直接读引擎（均有锁保护），改状态/调 AVKit 的动作转投主线程。
     nonisolated private func runOnMain(_ action: @escaping @MainActor () -> Void) {
-        if Thread.isMainThread {
-            MainActor.assumeIsolated { action() }
-            return
-        }
+        // 非隔离 AVKit 回调即使恰好在主线程也不保证处于 MainActor 隔离域，
+        // 不能在动态隔离断言下使用 assumeIsolated；统一投递到主 actor。
         Task { @MainActor in action() }
     }
 

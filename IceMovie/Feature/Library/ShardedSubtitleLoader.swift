@@ -158,8 +158,16 @@ final class ShardedSubtitleLoader {
         guard to > from, !Task.isCancelled else { return false }
         let began = ProcessInfo.processInfo.systemUptime
         do {
+            let cancellation = SubtitleWindowCancellation()
             let readTask = Task.detached(priority: .utility) { [source, entry, streamIndex] in
+                try Task.checkCancellation()
                 let byteSource = try await source.openSubtitleByteSource(path: entry.path)
+                cancellation.attach(byteSource)
+                if Task.isCancelled {
+                    cancellation.cancelReads()
+                    await byteSource.close()
+                    throw CancellationError()
+                }
                 do {
                     // 字幕窗口只需要流参数，不做完整探测；否则每个 60s 窗口都会
                     // 在 SMB 上重复读取大量容器数据。
@@ -169,6 +177,7 @@ final class ShardedSubtitleLoader {
                         fastProbe: true
                     )
                     defer { reader.close() }
+                    try Task.checkCancellation()
                     let events = try reader.readSubtitleEvents(
                         streamIndex: streamIndex,
                         from: from,
@@ -177,16 +186,18 @@ final class ShardedSubtitleLoader {
                     await byteSource.close()
                     return events
                 } catch {
+                    cancellation.cancelReads()
                     await byteSource.close()
                     throw error
                 }
             }
-            // 外层 stop()/切集时取消本次窗口读取，让 readSubtitleEvents 在
-            // 下一个包边界退出，避免旧窗口继续和播放读抢 SMB 带宽。
+            // 外层 stop()/切集时取消本次窗口读取，并取消底层字节源在途读取，
+            // 避免旧窗口继续和播放读抢 SMB 带宽。
             let events = try await withTaskCancellationHandler {
                 try await readTask.value
             } onCancel: {
                 readTask.cancel()
+                cancellation.cancelReads()
             }
             guard !Task.isCancelled else { return false }
 
@@ -252,5 +263,31 @@ final class ShardedSubtitleLoader {
         }
         guard let text, !text.isEmpty else { return nil }
         return SubtitleCue(start: event.start, end: event.end, text: text)
+    }
+}
+
+/// 供取消回调线程与读任务共享当前底层字节源，保证取消能传递到 SMB 读取。
+private final class SubtitleWindowCancellation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var source: (any ByteSource)?
+    private var cancelled = false
+
+    func attach(_ newSource: any ByteSource) {
+        let shouldCancel: Bool = lock.withLock {
+            if cancelled { return true }
+            source = newSource
+            return false
+        }
+        if shouldCancel {
+            (newSource as? ReadCancelling)?.cancelReads()
+        }
+    }
+
+    func cancelReads() {
+        let current: (any ByteSource)? = lock.withLock {
+            cancelled = true
+            return source
+        }
+        (current as? ReadCancelling)?.cancelReads()
     }
 }

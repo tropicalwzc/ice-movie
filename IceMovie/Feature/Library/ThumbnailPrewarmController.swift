@@ -110,9 +110,14 @@ final class ThumbnailPrewarmController {
             let batch = Array(entries[nextIndex..<end])
             nextIndex = end
             await withTaskGroup(of: Void.self) { group in
-                for entry in batch {
+                for (index, entry) in batch.enumerated() {
                     group.addTask { [weak self] in
                         await self?.generateAndRecord(entry)
+                    }
+                    // 依次让出主 actor：保持条目启动顺序稳定，同时仍允许最多
+                    // maxConcurrent 个任务在网络/解码阶段并行。
+                    if index < batch.count - 1 {
+                        await Task.yield()
                     }
                 }
             }

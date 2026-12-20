@@ -9,17 +9,9 @@ struct SMBHandleBox: @unchecked Sendable {
 /// 重开文件句柄的闭包。会话重连后用它恢复读取。
 struct SMBHandleProvider: @unchecked Sendable {
     let open: () async throws -> SMBHandleBox
-    /// 当前句柄是否仍属于活动会话的客户端。重连 / 切换共享会替换客户端并释放
-    /// 旧上下文及其中全部句柄，旧句柄不能再用。传入待检查的句柄（而不是创建
-    /// 数据源时的原始客户端），这样重开后新句柄会被判定为有效。
-    let isCurrent: ((SMBHandleBox) async -> Bool)?
 
-    init(
-        open: @escaping () async throws -> SMBHandleBox,
-        isCurrent: ((SMBHandleBox) async -> Bool)? = nil
-    ) {
+    init(open: @escaping () async throws -> SMBHandleBox) {
         self.open = open
-        self.isCurrent = isCurrent
     }
 }
 
@@ -201,6 +193,9 @@ final class SMBFileByteSource: ByteSource, BufferMetricsProviding, NetworkSpeedP
             let task = prefetchTask
             prefetchTask = nil
             prefetchActive = false
+            // 显式关闭播放/取消读取时立即释放小读与容器头缓存，不等对象释放。
+            smallRanges.removeAll()
+            pinnedHeaderRanges.removeAll()
             return (task, handle)
         }
         // 先让 AVIO 等待的 continuation 立即返回；句柄关闭可能受 libsmb2
@@ -209,28 +204,78 @@ final class SMBFileByteSource: ByteSource, BufferMetricsProviding, NetworkSpeedP
         state.task?.cancel()
         ring.reset()
         if let handle = state.handle {
-            let scheduler = self.scheduler
-            let owner = readOwnerID
-            Task.detached(priority: .userInitiated) {
-                // 取消只提前 resume 调用方；worker 线程可能仍在执行同步 pread。
-                // 必须等它真正退出后再 close，否则 smb2_close 会释放 pread 正在用的
-                // smb2fh（以及新旧读取共用 libsmb2 上下文的竞态）。
-                await scheduler.waitUntilIdle(owner: owner)
-                handle.close()
-            }
+            // 取消只提前 resume 调用方；后台等 worker 退出后再 close。
+            scheduleHandleClose(handle)
         }
         diag("reads cancel")
     }
 
-    /// 重连后旧客户端上下文里的句柄已随旧上下文释放；发现句柄过期先重开，不拿旧句柄读。
+    /// 重连后旧客户端上下文里的句柄已随旧上下文释放；正常路径只做本地
+    /// client/代次校验，不每块读回问 actor；发现失效才请求重开并把新句柄
+    /// 与取消事务原子提交。
     private func refreshedBox(_ box: SMBHandleBox) async throws -> SMBHandleBox {
-        guard let reopen, let isCurrent = reopen.isCurrent else { return box }
-        if await isCurrent(box) { return box }
-        if lock.withLock({ closed }) { throw ByteSourceError.closed }
+        if box.handle.isLocallyUsable { return box }
+        guard let reopen else { return box }
+        try throwIfClosed()
         let newBox = try await reopen.open()
-        if lock.withLock({ closed }) { throw ByteSourceError.closed }
-        lock.withLock { handle = newBox.handle }
+        try adopt(newBox)
         return newBox
+    }
+
+    /// 将重开得到的新句柄纳入源状态。取消/关闭期间才拿到的新句柄必须立即
+    /// 关闭并报错，避免并发重开泄漏句柄。关闭旧句柄不能占用 Swift 并发线程：
+    /// 同源预读可能仍在同一句柄上执行同步 pread（等待 SMB 回包最长 30s），
+    /// 因此和 cancelReads 一样交给后台任务等待调度器空闲后再 close。
+    private func adopt(_ newBox: SMBHandleBox) throws {
+        let outcome = lock.withLock { () -> (wasClosed: Bool, old: SMB2FileHandle?) in
+            if closed { return (true, nil) }
+            let old = handle
+            handle = newBox.handle
+            return (false, old)
+        }
+        if outcome.wasClosed {
+            scheduleHandleClose(newBox.handle)
+            throw ByteSourceError.closed
+        }
+        if let old = outcome.old, old !== newBox.handle {
+            scheduleHandleClose(old)
+        }
+    }
+
+    /// 等待调度器上该源的同步 pread 退出后在后台关闭句柄；不在并发线程上
+    /// 持上下文锁等待 SMB 回包。
+    ///
+    /// 注意残余窗口：`waitUntilIdle(owner:)` 只等待调度器当前正在运行的该 owner
+    /// job；若某次读取已通过 `currentHandleBox()` 捕获旧句柄、但尚未 submit，
+    /// 它可能在 close 之后才进入调度器。该窗口是安全的（不构成 UAF），因为
+    /// `SMB2FileHandle.close()` 会取上下文锁并清空内部 handle，迟到 pread 在
+    /// `withValidHandle` 中看到 nil 后直接返回 EBADF，不会再触碰旧 smb2fh。
+    private func scheduleHandleClose(_ handle: SMB2FileHandle) {
+        let scheduler = self.scheduler
+        let owner = readOwnerID
+        Task.detached(priority: .utility) {
+            await scheduler.waitUntilIdle(owner: owner)
+            handle.close()
+        }
+    }
+
+    private func throwIfClosed() throws {
+        if lock.withLock({ closed }) { throw ByteSourceError.closed }
+    }
+
+    private func normalizedReadError(_ error: any Error) -> any Error {
+        if error is CancellationError { return error }
+        if let readError = error as? SMBReadError, readError == .cancelled {
+            return ByteSourceError.closed
+        }
+        return error
+    }
+
+    private func isTerminalReadError(_ error: any Error) -> Bool {
+        if error is CancellationError { return true }
+        if error is ByteSourceError { return true }
+        if let readError = error as? SMBReadError, readError == .cancelled { return true }
+        return lock.withLock { closed }
     }
 
     func setSupply(audioAhead: Double, videoAhead: Double) {
@@ -304,6 +349,7 @@ final class SMBFileByteSource: ByteSource, BufferMetricsProviding, NetworkSpeedP
 
     func read(at offset: Int64, count: Int) async throws -> Data {
         guard count > 0 else { return Data() }
+        if Task.isCancelled { throw CancellationError() }
         let closedNow = lock.withLock { closed }
         guard !closedNow else { throw ByteSourceError.closed }
         if let length, offset >= length { return Data() }
@@ -340,6 +386,7 @@ final class SMBFileByteSource: ByteSource, BufferMetricsProviding, NetworkSpeedP
                 return cached
             }
             let data = try await fetchExact(at: offset, count: count)
+            try throwIfClosed()
             storeSmallRange(data, at: offset)
             if priority == .playback, !data.isEmpty {
                 // seek 后的 AVIO 窗口从 64KB 增长，第一块小读就要恢复预读，
@@ -361,6 +408,7 @@ final class SMBFileByteSource: ByteSource, BufferMetricsProviding, NetworkSpeedP
                 chunk = cached
             } else {
                 chunk = try await fetchChunk(at: chunkStart)
+                try throwIfClosed()
                 ring.store(chunk, at: chunkStart)
             }
 
@@ -414,6 +462,7 @@ final class SMBFileByteSource: ByteSource, BufferMetricsProviding, NetworkSpeedP
         var retried = false
 
         while remaining > 0 {
+            if Task.isCancelled { throw CancellationError() }
             if let length = lengthValue, offset >= length { break }
             let want: Int
             if let length = lengthValue {
@@ -436,19 +485,18 @@ final class SMBFileByteSource: ByteSource, BufferMetricsProviding, NetworkSpeedP
                 offset += Int64(part.count)
                 remaining -= part.count
             } catch {
-                guard !retried, let reopen else { throw error }
-                if lock.withLock({ closed }) { throw error }
+                let normalized = normalizedReadError(error)
+                if isTerminalReadError(normalized) { throw normalized }
+                guard !retried, let reopen else { throw normalized }
                 retried = true
                 Log.notice(
                     .smb,
                     "读取失败，重开句柄 偏移=\(offset) 优先级=\(effectivePriority.label) "
-                        + error.localizedDescription
+                        + normalized.localizedDescription
                 )
+                try throwIfClosed()
                 let newBox = try await reopen.open()
-                if lock.withLock({ closed }) { throw error }
-                lock.withLock {
-                    handle = newBox.handle
-                }
+                try adopt(newBox)
                 box = newBox
             }
         }
@@ -472,6 +520,7 @@ final class SMBFileByteSource: ByteSource, BufferMetricsProviding, NetworkSpeedP
         var reopenAttempts = 0
 
         while remaining > 0 {
+            if Task.isCancelled { throw CancellationError() }
             if let lengthValue, cursor >= lengthValue { break }
             let want: Int
             if let lengthValue {
@@ -493,17 +542,18 @@ final class SMBFileByteSource: ByteSource, BufferMetricsProviding, NetworkSpeedP
                 cursor += Int64(part.count)
                 remaining -= part.count
             } catch {
-                guard reopenAttempts < 3, let reopen else { throw error }
-                if lock.withLock({ closed }) { throw error }
+                let normalized = normalizedReadError(error)
+                if isTerminalReadError(normalized) { throw normalized }
+                guard reopenAttempts < 3, let reopen else { throw normalized }
                 Log.notice(
                     .smb,
                     "精确读失败，重开句柄 偏移=\(cursor) 优先级=\(priority.label) "
-                        + error.localizedDescription
+                        + normalized.localizedDescription
                 )
 
                 // 会话重连期间，另一路连接可能仍处于“正在连接”窗口。短暂退避后
                 // 再重开，避免把可恢复的 SMB 瞬时断连升级为 FFmpeg 永久 -5。
-                var reopenError: Error = error
+                var reopenError: any Error = normalized
                 var reopened = false
                 while reopenAttempts < 3 {
                     reopenAttempts += 1
@@ -512,18 +562,17 @@ final class SMBFileByteSource: ByteSource, BufferMetricsProviding, NetworkSpeedP
                         try? await Task.sleep(for: .milliseconds(delay))
                     }
                     if Task.isCancelled { throw CancellationError() }
-                    if lock.withLock({ closed }) { throw error }
+                    try throwIfClosed()
                     do {
                         let newBox = try await reopen.open()
-                        if lock.withLock({ closed }) { throw error }
-                        lock.withLock {
-                            handle = newBox.handle
-                        }
+                        try adopt(newBox)
                         box = newBox
                         reopened = true
                         break
                     } catch {
-                        reopenError = error
+                        let mapped = normalizedReadError(error)
+                        if isTerminalReadError(mapped) { throw mapped }
+                        reopenError = mapped
                     }
                 }
                 if !reopened { throw reopenError }

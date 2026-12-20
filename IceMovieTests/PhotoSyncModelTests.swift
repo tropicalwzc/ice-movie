@@ -188,6 +188,34 @@ final class PhotoSyncModelTests: XCTestCase {
         XCTAssertNil(model.plan)
     }
 
+    func testBackgroundCancelsScanningAndResetsState() async throws {
+        model.requestMark(path: "Photos")
+        await client.setSlowScan(true)
+        model.beginSync()
+        XCTAssertEqual(model.phase, .scanning)
+        model.handleScenePhase(.background)
+        XCTAssertEqual(model.phase, .idle, "扫描阶段退后台必须立即取消并复位")
+        XCTAssertFalse(model.isSheetPresented)
+        try? await Task.sleep(for: .milliseconds(500))
+        XCTAssertEqual(model.phase, .idle, "过期的扫描结果不得覆盖已复位状态")
+        XCTAssertFalse(model.isBusy)
+    }
+
+    func testInactivePhaseDoesNotCancelScanningOrAuthorizationFlow() async throws {
+        model.requestMark(path: "Photos")
+        await client.setSlowScan(true)
+        model.beginSync()
+        XCTAssertEqual(model.phase, .scanning)
+
+        // 系统权限弹窗/控制中心触发的 inactive 不是退后台，不能取消首次扫描。
+        model.handleScenePhase(.inactive)
+        XCTAssertEqual(model.phase, .scanning)
+        XCTAssertTrue(model.isBusy)
+
+        let enteredReview = await waitUntil(timeout: 5) { self.model.phase == .review }
+        XCTAssertTrue(enteredReview, "授权流程中的 inactive 不应把扫描取消回 idle")
+    }
+
     func testAuthorizationAlertIsActionable() {
         let alert = PhotoSyncModel.Alert.authorization
         XCTAssertEqual(alert.title, "需要照片权限")
@@ -234,9 +262,14 @@ private actor ModelPhotoClient: PhotoLibraryClient {
     nonisolated let data = Data([0x0A, 0x0B, 0x0C])
     private var status: PhotoLibraryAuthorizationStatus = .authorized
     private var failures: Set<String> = []
+    private var slowScan = false
 
     func setAuthorizationStatus(_ status: PhotoLibraryAuthorizationStatus) {
         self.status = status
+    }
+
+    func setSlowScan(_ slow: Bool) {
+        slowScan = slow
     }
 
     func setExportFailures(_ ids: Set<String>) {
@@ -262,7 +295,10 @@ private actor ModelPhotoClient: PhotoLibraryClient {
     func fetchImageAssets(
         skippingMetadataFor ids: Set<String>
     ) async throws -> [PhotoAssetDescriptor] {
-        [
+        if slowScan {
+            try? await Task.sleep(for: .milliseconds(300))
+        }
+        return [
             descriptor("m1", "IMG_2001.JPG", 2026, 5, 5, 22, 26, 9),
             descriptor("m2", "IMG_2002.JPG", 2026, 5, 6, 10, 0, 0),
         ]

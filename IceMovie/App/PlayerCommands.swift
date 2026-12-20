@@ -37,6 +37,15 @@ final class PlayerCommands {
         Log.info(.app, "命令总线卸载 token=\(token.uuidString.prefix(8))")
     }
 
+    /// 关闭播放/替换会话时显式解绑，不等待可能延迟的视图 onDisappear。
+    func detach(engine: PlaybackEngine) {
+        guard self.engine === engine else { return }
+        activeToken = nil
+        self.engine = nil
+        toggleFullscreenHandler = nil
+        Log.info(.app, "命令总线随播放关闭卸载")
+    }
+
     func togglePlayPause() {
         guard let engine else { return }
         if engine.isPlaying {

@@ -82,6 +82,7 @@ final class LivePhotoMotionController {
     private var failureObserver: NSObjectProtocol?
     private var statusObservation: NSKeyValueObservation?
     private var didReportFailure = false
+    private var audioSessionActive = false
 
     init(data: Data, contentType: UTType) {
         let loader = LivePhotoResourceLoader(data: data, contentType: contentType)
@@ -141,10 +142,14 @@ final class LivePhotoMotionController {
 
     @MainActor
     func start() async {
-        try? await PlaybackAudioSession.activate()
+        if !audioSessionActive {
+            audioSessionActive = true
+            PlaybackAudioSession.begin()
+        }
         _ = await player.seek(to: .zero)
         if item.status == .failed {
             reportFailure(item.error?.localizedDescription ?? "动态播放失败")
+            endAudioSessionIfNeeded()
             return
         }
         player.play()
@@ -152,10 +157,12 @@ final class LivePhotoMotionController {
 
     func stop() {
         player.pause()
+        endAudioSessionIfNeeded()
     }
 
     func teardown() {
         player.pause()
+        endAudioSessionIfNeeded()
         player.replaceCurrentItem(with: nil)
         if let endObserver {
             NotificationCenter.default.removeObserver(endObserver)
@@ -167,6 +174,12 @@ final class LivePhotoMotionController {
         }
         statusObservation?.invalidate()
         statusObservation = nil
+    }
+
+    private func endAudioSessionIfNeeded() {
+        guard audioSessionActive else { return }
+        audioSessionActive = false
+        PlaybackAudioSession.end()
     }
 }
 

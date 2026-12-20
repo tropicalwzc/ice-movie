@@ -157,7 +157,8 @@ public actor SharedThumbnailCache {
         size: Int64,
         modified: Date?
     ) async {
-        guard acceptingStores, writable, await ensureLoaded(), index != nil, acceptingStores else {
+        guard !Task.isCancelled, acceptingStores, writable,
+              await ensureLoaded(), index != nil, acceptingStores, !Task.isCancelled else {
             return
         }
         let relativePath = SharedThumbnailKey.relativePath(
@@ -168,7 +169,9 @@ public actor SharedThumbnailCache {
         activeStores += 1
         defer { finishStore() }
         do {
-            try await provider.storeThumbnail(thumbnailData, relativePath: relativePath)
+            try await retryOnce {
+                try await provider.storeThumbnail(thumbnailData, relativePath: relativePath)
+            }
             index?.entries[path] = SharedThumbnailIndex.Entry(
                 thumb: relativePath,
                 width: width,
@@ -186,11 +189,21 @@ public actor SharedThumbnailCache {
                 scheduleFlush()
             }
         } catch {
-            writable = false
-            Log.notice(
-                .thumbnail,
-                "共享缩略图写入失败，本次会话降级为本地缓存：\(error.localizedDescription)"
-            )
+            if Task.isCancelled || error is CancellationError {
+                Log.debug(.thumbnail, "共享缩略图写入被取消，不降级缓存")
+                return
+            }
+            if acceptingStores {
+                writable = false
+                Log.notice(
+                    .thumbnail,
+                    "共享缩略图写入失败，本次会话降级为本地缓存：\(error.localizedDescription)"
+                )
+            } else {
+                // 共享切换停用期间在途 store 已尽力重试；失败只阻止本次写入，
+                // 不再把正常停用误报为“本次会话降级”。
+                Log.debug(.thumbnail, "停用期间的共享缩略图写入失败：\(error.localizedDescription)")
+            }
         }
     }
 
@@ -198,9 +211,10 @@ public actor SharedThumbnailCache {
         guard !deactivated else { return }
         flushTask?.cancel()
         flushTask = nil
-        // 两个 flush 并发时，后一个不等待前一个；前一个会在循环里继续
-        // 把等待期间新增的 dirtyEntries 写掉。
-        guard !persisting else { return }
+        // 多个 flush 必须串行：等待上一轮索引写入完成后，再由本轮把期间
+        // 新增的 dirtyEntries 落盘，避免旧快照覆盖新变更或切换共享时漏写。
+        await waitForPersisting()
+        guard !deactivated else { return }
         persisting = true
         defer { finishPersisting() }
         while dirtyEntries > 0, writable {
@@ -211,13 +225,28 @@ public actor SharedThumbnailCache {
             snapshot.version = SharedThumbnailIndex.currentVersion
             guard let data = try? JSONEncoder().encode(snapshot) else { return }
             do {
-                try await provider.storeIndex(data)
+                try await retryOnce {
+                    try await provider.storeIndex(data)
+                }
             } catch {
-                writable = false
-                Log.notice(
-                    .thumbnail,
-                    "共享缩略图索引写入失败，本次会话降级为本地缓存：\(error.localizedDescription)"
-                )
+                if Task.isCancelled || error is CancellationError {
+                    Log.debug(.thumbnail, "共享缩略图索引写入被取消")
+                    return
+                }
+                if acceptingStores {
+                    writable = false
+                    Log.notice(
+                        .thumbnail,
+                        "共享缩略图索引写入失败，本次会话降级为本地缓存：\(error.localizedDescription)"
+                    )
+                } else {
+                    // deactivateAndFlush 的最终 flush：失败时实例马上停用，
+                    // 不把正常的共享切换误报为运行期降级。
+                    Log.notice(
+                        .thumbnail,
+                        "共享缩略图停用前索引刷新失败：\(error.localizedDescription)"
+                    )
+                }
                 return
             }
             if mutationGeneration == generation {
@@ -235,9 +264,13 @@ public actor SharedThumbnailCache {
     /// 切换共享前调用：先拒绝新的侧车写入，等正在写的缩略图落盘后把索引刷到旧共享，
     /// 再彻底停用。这样旧实例不会在 `source.changeShare()` 之后把内容写进新共享。
     public func deactivateAndFlush() async {
+        // 先拒绝新写入，再等在途 store 完成与正在执行的 flush 串行落盘；
+        // 最后才置 deactivated，确保旧共享索引写入不会拖到新共享会话之后。
         acceptingStores = false
         await waitForActiveStores()
         await flush()
+        await waitForPersisting()
+        guard !deactivated else { return }
         deactivated = true
         writable = false
         available = false
@@ -263,7 +296,7 @@ public actor SharedThumbnailCache {
     }
 
     private func scheduleFlush() {
-        guard flushTask == nil else { return }
+        guard !deactivated, acceptingStores, flushTask == nil else { return }
         flushTask = Task { [weak self] in
             try? await Task.sleep(for: Self.flushDelay)
             guard !Task.isCancelled else { return }
@@ -433,6 +466,19 @@ public actor SharedThumbnailCache {
         }
         index = SharedThumbnailIndex()
         return true
+    }
+
+    /// 侧车读写失败只做一次受限重试，仍失败即降级本地缓存，不无限阻塞网格。
+    private func retryOnce<T>(_ operation: () async throws -> T) async throws -> T {
+        do {
+            return try await operation()
+        } catch {
+            // acceptingStores 只拒绝新的写入请求；在途 store 与停用前的最终
+            // flush 仍应获得一次瞬时网络错误重试，直到实例真正 deactivated。
+            if Task.isCancelled || deactivated { throw error }
+            Log.debug(.thumbnail, "侧车写入失败，重试一次：\(error.localizedDescription)")
+            return try await operation()
+        }
     }
 
     private func modifiedTime(_ date: Date?) -> TimeInterval {

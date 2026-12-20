@@ -8,6 +8,7 @@ import ThumbnailKit
 @main
 struct IceMovieApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @Environment(\.scenePhase) private var scenePhase
 
     init() {
         // iPhone 媒体库固定竖屏；播放时由 AppOrientation 切到横屏。
@@ -45,6 +46,10 @@ struct IceMovieApp: App {
     var body: some Scene {
         WindowGroup {
             RootView()
+                // App 级场景观察覆盖媒体库、播放页、连接页与自检路径。
+                .onChange(of: scenePhase) { _, phase in
+                    LifecycleHeartbeat.handleScenePhase(phase)
+                }
         }
         .modelContainer(
             for: [

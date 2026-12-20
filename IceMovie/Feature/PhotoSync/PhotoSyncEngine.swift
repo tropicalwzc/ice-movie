@@ -150,6 +150,9 @@ struct PhotoSyncEngine {
             } catch is CancellationError {
                 result.cancelled = true
                 break
+            } catch PhotoLibraryClientError.cancelled {
+                result.cancelled = true
+                break
             } catch {
                 result.failures.append(
                     PhotoSyncFailure(

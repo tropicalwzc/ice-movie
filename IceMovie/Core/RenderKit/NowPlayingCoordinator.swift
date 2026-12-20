@@ -36,6 +36,16 @@ public final class NowPlayingCenter {
         coordinator?.deactivate()
         coordinator = nil
         engineID = nil
+        references = 0
+    }
+
+    /// 关闭播放/切换文件时立即清除该引擎的全部引用，避免全屏退出延迟导致残留。
+    public func detachAll(engine: PlaybackEngine) {
+        guard engineID == ObjectIdentifier(engine) else { return }
+        coordinator?.deactivate()
+        coordinator = nil
+        engineID = nil
+        references = 0
     }
 }
 

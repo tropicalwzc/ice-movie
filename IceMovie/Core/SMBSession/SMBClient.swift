@@ -96,20 +96,23 @@ public actor SMBClient {
     }
 
     private var manager: SMB2Manager?
+    /// manager 安装/失效次数；用于丢弃跨等待的旧会话操作。
+    private var managerEpoch: UInt64 = 0
     private var connectedShare: String?
     private var connectedHost: String?
     private var session: SessionCredentials?
     private var heartbeatTask: Task<Void, Never>?
-    private var reconnectTask: Task<Void, Never>?
+    /// 单一在途重连任务：心跳、请求级重试和共享切换共用。
+    private var reconnectTask: Task<Void, Error>?
     private var reconnectToken: UUID?
-    private var reconnectNowTask: Task<Void, Error>?
-    private var reconnectNowToken: UUID?
     private var lastReconnectError: SMBConnectionError?
     private var connectTask: Task<Void, Error>?
     private var connectTaskKey: ConnectKey?
     private var connectGeneration = 0
     private var state: SMBSessionState = .idle
-    private let readScheduler = SMBReadScheduler(label: "smb-read")
+    private var readScheduler = SMBReadScheduler(label: "smb-read")
+    private var readLimitBytesPerSecond = 0
+    private let blockingQueue = DispatchQueue(label: "com.wangzicheng.icemovie.smb-blocking", qos: .utility)
     /// 必须低于播放调度器的 30 秒期限，让不可取消的同步 pread 能有界退出。
     private static let operationTimeout: TimeInterval = 25
     /// 首次连接与自动重连共用同一套解析重试；覆盖路由器 DNS 刚重启/Wi-Fi 漫游窗口。
@@ -143,14 +146,55 @@ public actor SMBClient {
     ) {
         self.heartbeatInterval = heartbeatInterval
         self.reconnectPolicy = reconnectPolicy
-        readScheduler.setLimit(bytesPerSecond: max(0, readLimitKBps) * 1024)
+        readLimitBytesPerSecond = max(0, readLimitKBps) * 1024
+        readScheduler.setLimit(bytesPerSecond: readLimitBytesPerSecond)
+    }
+
+    deinit {
+        // 显式关闭让 worker 线程与心跳/重连任务在有界时间内退出。
+        heartbeatTask?.cancel()
+        reconnectTask?.cancel()
+        connectTask?.cancel()
+        readScheduler.shutdown()
     }
 
     public func currentState() -> SMBSessionState { state }
 
+    /// 当前是否拥有可用的活跃会话（不是仅凭非空的旧 manager 引用判断）。
+    public func isSessionReady() -> Bool {
+        managerIsUsable
+    }
+
+    private var managerIsUsable: Bool {
+        guard let manager else { return false }
+        let connected = manager.client?.isConnected ?? false
+        return SMBReconnectPolicyEvaluator.isSessionUsable(
+            state: state,
+            hasManager: true,
+            clientConnected: connected
+        )
+    }
+
+    private func currentManagerIfUsable() -> SMB2Manager? {
+        managerIsUsable ? manager : nil
+    }
+
+    private func currentManagerOrThrow() throws -> SMB2Manager {
+        guard let manager = currentManagerIfUsable() else {
+            throw lastReconnectError ?? SMBConnectionError.notConnected
+        }
+        return manager
+    }
+
     /// 仅用于带宽验收：动态调整总读取速率。
     public func setReadLimit(kbps: Int) {
-        readScheduler.setLimit(bytesPerSecond: max(0, kbps) * 1024)
+        readLimitBytesPerSecond = max(0, kbps) * 1024
+        readScheduler.setLimit(bytesPerSecond: readLimitBytesPerSecond)
+    }
+
+    /// 是否仍保留可重连的会话凭据。
+    public func hasStoredSession() -> Bool {
+        session != nil
     }
 
     // MARK: - 会话
@@ -227,6 +271,7 @@ public actor SMBClient {
                 throw CancellationError()
             }
             self.manager = manager
+            managerEpoch &+= 1
             self.connectedShare = targetShare
             self.connectedHost = address.raw
             self.session = SessionCredentials(
@@ -241,8 +286,8 @@ public actor SMBClient {
             startHeartbeat()
             Log.info(.smb, "共享已连接 share=\(targetShare) 耗时=\(Self.milliseconds(since: began))")
         } catch {
+            try? await manager.disconnectShare(gracefully: false)
             if Task.isCancelled || connectGeneration != generation {
-                try? await manager.disconnectShare(gracefully: false)
                 throw CancellationError()
             }
             Self.logRaw(error)
@@ -314,16 +359,17 @@ public actor SMBClient {
     private func teardownCurrentSession() async {
         heartbeatTask?.cancel()
         reconnectTask?.cancel()
-        reconnectNowTask?.cancel()
         heartbeatTask = nil
         reconnectTask = nil
         reconnectToken = nil
-        reconnectNowTask = nil
-        reconnectNowToken = nil
         lastReconnectError = nil
         session = nil
         state = .idle
+        managerEpoch &+= 1
         readScheduler.cancelAll(error: .disconnected)
+        readScheduler.shutdown()
+        readScheduler = SMBReadScheduler(label: "smb-read")
+        readScheduler.setLimit(bytesPerSecond: readLimitBytesPerSecond)
         guard let manager else { return }
         self.manager = nil
         connectedShare = nil
@@ -343,11 +389,12 @@ public actor SMBClient {
 
     private func startHeartbeat() {
         heartbeatTask?.cancel()
+        let interval = heartbeatInterval
         heartbeatTask = Task { [weak self] in
             while !Task.isCancelled {
-                guard let self else { return }
-                try? await Task.sleep(for: self.heartbeatInterval)
-                guard !Task.isCancelled else { return }
+                // 先睡眠再弱取 self，避免在睡眠期间由 Task 强持有客户端造成释放环。
+                try? await Task.sleep(for: interval)
+                guard !Task.isCancelled, let self else { return }
                 await self.heartbeatTick()
             }
         }
@@ -355,7 +402,9 @@ public actor SMBClient {
 
     private func heartbeatTick() async {
         let generation = connectGeneration
-        guard let manager, state.isConnected else { return }
+        // 不用 managerIsUsable 做前置条件：底层 socket 已断开时 manager 仍在，
+        // 必须通过一次 echo 失败进入重连状态机（模拟掉线/长后台半开连接都走这里）。
+        guard case .connected = state, let manager else { return }
         do {
             try await manager.echo()
             Log.debug(.smb, "心跳成功 host=\(connectedHost ?? "-")")
@@ -375,61 +424,111 @@ public actor SMBClient {
 
     private func reconnectWithBackoff() async {
         guard let session else { return }
-        if let existing = reconnectTask {
-            await existing.value
-            return
-        }
+        _ = try? await ensureReconnected(session: session, allowBackoff: true)
+    }
 
+    /// 心跳/请求共用单飞重连。actor 在 await 点重入时后来者等待同一任务，
+    /// 不会出现两个 manager 互相替换、断开健康连接。
+    private func ensureReconnected(
+        session: SessionCredentials,
+        allowBackoff: Bool
+    ) async throws {
+        if managerIsUsable { return }
+        if let existing = reconnectTask {
+            try await existing.value
+            if managerIsUsable { return }
+            throw lastReconnectError ?? SMBConnectionError.notConnected
+        }
+        let generation = connectGeneration
         let token = UUID()
         let task = Task { [weak self] in
-            guard let self else { return }
-            await self.runReconnectLoop(session: session)
+            guard let self else { throw CancellationError() }
+            try await self.runReconnect(
+                session: session,
+                generation: generation,
+                allowBackoff: allowBackoff
+            )
         }
         reconnectTask = task
         reconnectToken = token
-        await task.value
-        // 旧会话退避结束时不能清掉新会话已经安装的重连任务。
-        if reconnectToken == token {
-            reconnectTask = nil
-            reconnectToken = nil
+        defer {
+            if reconnectToken == token {
+                reconnectTask = nil
+                reconnectToken = nil
+            }
+        }
+        do {
+            try await task.value
+        } catch {
+            if managerIsUsable { return }
+            throw error
         }
     }
 
-    private func runReconnectLoop(session: SessionCredentials) async {
-        let generation = connectGeneration
-        for attempt in 1...max(1, reconnectPolicy.maxAttempts) {
-            guard let delay = reconnectPolicy.delay(forAttempt: attempt) else { break }
-            Log.notice(
-                .smb,
-                "重连退避 attempt=\(attempt)/\(reconnectPolicy.maxAttempts) 间隔=\(delay)s"
-            )
-            try? await Task.sleep(for: .seconds(delay))
-            guard !Task.isCancelled, isCurrentSession(session, generation: generation) else {
-                return
+    private func runReconnect(
+        session: SessionCredentials,
+        generation: Int,
+        allowBackoff: Bool
+    ) async throws {
+        let attempts = allowBackoff ? max(1, reconnectPolicy.maxAttempts) : 1
+        var lastError: SMBConnectionError?
+        for attempt in 1...attempts {
+            if allowBackoff {
+                guard let delay = reconnectPolicy.delay(forAttempt: attempt) else { break }
+                Log.notice(
+                    .smb,
+                    "重连退避 attempt=\(attempt)/\(reconnectPolicy.maxAttempts) 间隔=\(delay)s"
+                )
+                if delay > 0 {
+                    try? await Task.sleep(for: .seconds(delay))
+                }
+            } else if attempt > 1 {
+                break
             }
-            state = .reconnecting(attempt: attempt)
+            guard !Task.isCancelled,
+                  isCurrentSession(session, generation: generation) else {
+                throw CancellationError()
+            }
+            state = .reconnecting(attempt: allowBackoff ? attempt : 0)
 
             do {
                 let manager = try await makeManager(session: session)
-                guard !Task.isCancelled, isCurrentSession(session, generation: generation) else {
+                guard !Task.isCancelled,
+                      isCurrentSession(session, generation: generation) else {
+                    try? await manager.disconnectShare(gracefully: false)
+                    throw CancellationError()
+                }
+                if managerIsUsable {
+                    // 另一个请求已成功安装并验证了健康会话：丢弃本次结果，绝不替换或断开它。
                     try? await manager.disconnectShare(gracefully: false)
                     return
                 }
                 lastReconnectError = nil
-                installReconnectedManager(manager, session: session)
-                Log.info(.smb, "重连成功 attempt=\(attempt) host=\(session.address.raw)")
-                return
+                if installReconnectedManager(manager, session: session, generation: generation) {
+                    startHeartbeat()
+                    if allowBackoff {
+                        Log.info(.smb, "重连成功 attempt=\(attempt) host=\(session.address.raw)")
+                    } else {
+                        Log.info(.smb, "按请求重连成功 host=\(session.address.raw)")
+                    }
+                    return
+                }
+                if managerIsUsable { return }
+                throw lastReconnectError ?? SMBConnectionError.staleHandle("重连结果已过期")
             } catch is CancellationError {
-                return
+                throw CancellationError()
             } catch {
-                guard isCurrentSession(session, generation: generation) else { return }
+                guard isCurrentSession(session, generation: generation) else {
+                    throw CancellationError()
+                }
                 let mapped = (error as? SMBConnectionError)
                     ?? Self.map(error, host: session.address.raw, context: .connection)
                 lastReconnectError = mapped
+                lastError = mapped
                 if !mapped.isRecoverable {
-                    state = .failed(mapped.localizedDescription)
+                    markConnectionFailed(mapped.localizedDescription)
                     Log.error(.smb, "重连停止：\(mapped.localizedDescription)")
-                    return
+                    throw mapped
                 }
                 Log.error(
                     .smb,
@@ -437,9 +536,31 @@ public actor SMBClient {
                 )
             }
         }
-        guard isCurrentSession(session, generation: generation) else { return }
-        state = .failed("连续 \(reconnectPolicy.maxAttempts) 次重连失败")
-        Log.error(.smb, "重连停止：达到最大尝试次数")
+        guard isCurrentSession(session, generation: generation) else {
+            throw CancellationError()
+        }
+        let message: String
+        if allowBackoff {
+            message = "连续 \(reconnectPolicy.maxAttempts) 次重连失败"
+        } else {
+            message = lastError?.localizedDescription ?? "重连失败"
+        }
+        markConnectionFailed(message)
+        Log.error(.smb, "重连停止：\(message)")
+        throw lastError ?? SMBConnectionError.notConnected
+    }
+
+    /// 明确失败态并清空不可用的 manager 引用；旧 manager 只在后台断开，
+    /// 绝不能阻塞 actor 或影响后续新建的会话。
+    private func markConnectionFailed(_ message: String) {
+        state = .failed(message)
+        managerEpoch &+= 1
+        connectedShare = nil
+        guard let stale = manager else { return }
+        manager = nil
+        Task.detached(priority: .utility) {
+            try? await stale.disconnectShare(gracefully: false)
+        }
     }
 
     /// 请求级修复：只尝试一次，成功后就地恢复，避免目录请求等待完整退避。
@@ -447,66 +568,26 @@ public actor SMBClient {
     private func reconnectNow() async throws {
         if let connectTask {
             try await connectTask.value
-            if manager != nil { return }
+            if managerIsUsable { return }
         }
         if let reconnectTask {
-            await reconnectTask.value
-            if manager != nil { return }
+            try await reconnectTask.value
+            if managerIsUsable { return }
             throw lastReconnectError ?? SMBConnectionError.notConnected
         }
-        if let reconnectNowTask {
-            try await reconnectNowTask.value
+        guard managerIsUsable else {
+            guard let session else { throw SMBConnectionError.notConnected }
+            try await ensureReconnected(session: session, allowBackoff: false)
+            guard managerIsUsable else {
+                throw lastReconnectError ?? SMBConnectionError.notConnected
+            }
             return
-        }
-        guard let session else { throw SMBConnectionError.notConnected }
-        let generation = connectGeneration
-        let token = UUID()
-        let task = Task { [weak self] in
-            guard let self else { throw CancellationError() }
-            try await self.performRequestReconnect(session: session, generation: generation)
-        }
-        reconnectNowTask = task
-        reconnectNowToken = token
-        defer {
-            if reconnectNowToken == token {
-                reconnectNowTask = nil
-                reconnectNowToken = nil
-            }
-        }
-        try await task.value
-    }
-
-    private func performRequestReconnect(
-        session: SessionCredentials,
-        generation: Int
-    ) async throws {
-        do {
-            let manager = try await makeManager(session: session)
-            guard !Task.isCancelled, isCurrentSession(session, generation: generation) else {
-                try? await manager.disconnectShare(gracefully: false)
-                throw CancellationError()
-            }
-            lastReconnectError = nil
-            installReconnectedManager(manager, session: session)
-            startHeartbeat()
-            Log.info(.smb, "按请求重连成功 host=\(session.address.raw)")
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            guard isCurrentSession(session, generation: generation) else {
-                throw CancellationError()
-            }
-            let mapped = (error as? SMBConnectionError)
-                ?? Self.map(error, host: session.address.raw, context: .connection)
-            lastReconnectError = mapped
-            state = .failed(mapped.localizedDescription)
-            throw mapped
         }
     }
 
     /// 指定句柄是否仍绑定在当前安装的会话客户端上；重连 / 切换共享后旧句柄失效。
     private func isCurrentHandle(_ handle: SMB2FileHandle) -> Bool {
-        guard let client = manager?.client else { return false }
+        guard let client = currentManagerIfUsable()?.client else { return false }
         return handle.isOn(client)
     }
 
@@ -514,20 +595,34 @@ public actor SMBClient {
         connectGeneration == generation && self.session == session
     }
 
+    @discardableResult
     private func installReconnectedManager(
         _ newManager: SMB2Manager,
-        session: SessionCredentials
-    ) {
+        session: SessionCredentials,
+        generation: Int
+    ) -> Bool {
+        let canInstall = SMBReconnectPolicyEvaluator.shouldInstallReconnectedManager(
+            isCurrentSession: isCurrentSession(session, generation: generation),
+            hasHealthySession: managerIsUsable
+        )
+        guard canInstall else {
+            Task.detached(priority: .utility) {
+                try? await newManager.disconnectShare(gracefully: false)
+            }
+            return false
+        }
         let previous = manager
         manager = newManager
+        managerEpoch &+= 1
         connectedHost = session.address.raw
         connectedShare = session.share
         state = .connected
-        if let previous {
+        if let previous, previous !== newManager {
             Task.detached(priority: .utility) {
                 try? await previous.disconnectShare(gracefully: false)
             }
         }
+        return true
     }
 
     private func makeManager(session: SessionCredentials) async throws -> SMB2Manager {
@@ -554,35 +649,88 @@ public actor SMBClient {
     }
 
     private func ensureManager() async throws {
-        if manager != nil { return }
+        if managerIsUsable { return }
         if let connectTask {
             try await connectTask.value
-            if manager != nil { return }
+            if managerIsUsable { return }
         }
         guard session != nil else { throw SMBConnectionError.notConnected }
         try await reconnectNow()
+        guard managerIsUsable else {
+            throw lastReconnectError ?? SMBConnectionError.notConnected
+        }
+    }
+
+    private func isCurrent(_ manager: SMB2Manager) -> Bool {
+        managerIsUsable && self.manager === manager
+    }
+
+    private func requireCurrent(_ manager: SMB2Manager) throws {
+        guard isCurrent(manager) else {
+            throw SMBConnectionError.staleHandle("会话在操作期间已重连")
+        }
+    }
+
+    /// 将阻塞型 libsmb2 调用移出 actor/主线程，放到专用串行阻塞队列执行。
+    private func runBlocking<T: Sendable>(
+        _ body: @escaping @Sendable () throws -> T
+    ) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            blockingQueue.async {
+                continuation.resume(with: Result { try body() })
+            }
+        }
+    }
+
+    private struct OpenedHandle: @unchecked Sendable {
+        let box: SMBHandleBox
+        let size: Int64?
+    }
+
+    private func openReadHandle(
+        path: String,
+        manager: SMB2Manager,
+        client: SMB2Client
+    ) async throws -> OpenedHandle {
+        let opened = try await runBlocking {
+            let handle = try SMB2FileHandle(forReadingAtPath: path, on: client)
+            let size = (try? handle.fstat().smb2_size).map(Int64.init)
+            return OpenedHandle(box: SMBHandleBox(handle: handle), size: size)
+        }
+        guard isCurrent(manager) else {
+            opened.box.handle.close()
+            throw SMBConnectionError.staleHandle("打开文件期间会话已重连")
+        }
+        return opened
     }
 
     /// 读取层发现句柄失效时调用：先尝试用当前会话重开，失败则重连一次再开。
     private func reopenHandle(path: String) async throws -> SMBHandleBox {
-        if let manager, let client = manager.client {
-            if let handle = try? SMB2FileHandle(forReadingAtPath: path, on: client) {
+        if let manager = currentManagerIfUsable(), let client = manager.client {
+            do {
+                let opened = try await openReadHandle(path: path, manager: manager, client: client)
                 Log.info(.smb, "重开文件句柄 \(Log.shortPath(path))")
-                return SMBHandleBox(handle: handle)
+                return opened.box
+            } catch {
+                let mapped = (error as? SMBConnectionError)
+                    ?? Self.map(error, host: connectedHost ?? "")
+                guard mapped.isRecoverable else { throw mapped }
+                Log.notice(.smb, "当前会话重开句柄失败，准备重连后重试 \(Log.shortPath(path)) \(mapped.localizedDescription)")
             }
         }
 
         Log.notice(.smb, "句柄失效且当前会话不可用，重连后重开 \(Log.shortPath(path))")
         try await reconnectNow()
-        guard let manager, let client = manager.client else {
-            throw SMBConnectionError.notConnected
+        guard let manager = currentManagerIfUsable(), let client = manager.client else {
+            throw lastReconnectError ?? SMBConnectionError.notConnected
         }
         do {
-            let handle = try SMB2FileHandle(forReadingAtPath: path, on: client)
+            let opened = try await openReadHandle(path: path, manager: manager, client: client)
             Log.info(.smb, "重连后重开文件句柄 \(Log.shortPath(path))")
-            return SMBHandleBox(handle: handle)
+            return opened.box
         } catch {
-            let mapped = Self.map(error, host: connectedHost ?? "")
+            let mapped = (error as? SMBConnectionError)
+                ?? Self.map(error, host: connectedHost ?? "")
             throw mapped
         }
     }
@@ -604,12 +752,13 @@ public actor SMBClient {
     }
 
     private func fetchDirectory(path: String) async throws -> [SMBEntry] {
-        guard let manager else { throw SMBConnectionError.notConnected }
+        guard let manager = currentManagerIfUsable() else { throw SMBConnectionError.notConnected }
         let began = Date()
         let shown = path.isEmpty ? "/" : path
 
         do {
             let items = try await manager.contentsOfDirectory(atPath: path)
+            try requireCurrent(manager)
             let entries = items.compactMap(Self.makeEntry)
             Log.info(.smb, "目录枚举成功 path=\(shown) 数量=\(entries.count) 耗时=\(Self.milliseconds(since: began))")
             return entries.sorted { lhs, rhs in
@@ -725,28 +874,38 @@ public actor SMBClient {
 
     public func fileExists(path: String) async throws -> Bool {
         try await ensureManager()
-        guard let manager else { throw SMBConnectionError.notConnected }
-        return await fileExists(atPath: path, manager: manager)
+        guard let manager = currentManagerIfUsable() else {
+            throw SMBConnectionError.notConnected
+        }
+        let exists = await fileExists(atPath: path, manager: manager)
+        try requireCurrent(manager)
+        return exists
     }
 
     private func performCreateDirectory(path: String) async throws {
-        guard let manager else { throw SMBConnectionError.notConnected }
+        guard let manager = currentManagerIfUsable() else {
+            throw SMBConnectionError.notConnected
+        }
         let components = path.split(separator: "/", omittingEmptySubsequences: true)
         guard !components.isEmpty else { return }
         var current = ""
         for component in components {
             current += current.isEmpty ? String(component) : "/\(component)"
-            if await fileExists(atPath: current, manager: manager) {
-                continue
-            }
+            let exists = await fileExists(atPath: current, manager: manager)
+            try requireCurrent(manager)
+            if exists { continue }
             do {
                 try await manager.createDirectory(atPath: current)
+                try requireCurrent(manager)
                 Log.debug(.smb, "创建目录成功 \(Log.shortPath(current))")
             } catch {
+                let mapped = (error as? SMBConnectionError)
+                    ?? Self.map(error, host: connectedHost ?? "")
+                if !mapped.isRecoverable { throw mapped }
                 // 并发创建或其他客户端已建好时，存在即视为成功。
-                if await fileExists(atPath: current, manager: manager) {
-                    continue
-                }
+                let nowExists = await fileExists(atPath: current, manager: manager)
+                try requireCurrent(manager)
+                if nowExists { continue }
                 throw error
             }
         }
@@ -782,8 +941,9 @@ public actor SMBClient {
                 )
             } catch {
                 if Task.isCancelled { throw CancellationError() }
-                if let manager,
+                if let manager = currentManagerIfUsable(),
                    let actual = try? await fileSize(atPath: path, manager: manager),
+                   isCurrent(manager),
                    actual == Int64(data.count) {
                     Log.info(
                         .smb,
@@ -803,8 +963,13 @@ public actor SMBClient {
         modified: Date?,
         onProgress: (@Sendable (Int64) -> Bool)?
     ) async throws {
-        guard let manager else { throw SMBConnectionError.notConnected }
-        guard !(await fileExists(atPath: path, manager: manager)) else {
+        guard let manager = currentManagerIfUsable() else {
+            throw SMBConnectionError.notConnected
+        }
+        let shareAtStart = connectedShare
+        let initiallyExists = await fileExists(atPath: path, manager: manager)
+        try requireCurrent(manager)
+        guard !initiallyExists else {
             throw SMBConnectionError.alreadyExists(path)
         }
 
@@ -823,11 +988,13 @@ public actor SMBClient {
                 toPath: tempPath,
                 progress: progress
             )
+            try requireCurrent(manager)
             if progressState.isAborted || Task.isCancelled {
                 throw CancellationError()
             }
 
             let attributes = try await manager.attributesOfItem(atPath: tempPath)
+            try requireCurrent(manager)
             let actualSize = (attributes[.fileSizeKey] as? NSNumber)?.int64Value
                 ?? (attributes[.fileSizeKey] as? Int64)
                 ?? Int64(data.count)
@@ -837,15 +1004,19 @@ public actor SMBClient {
                 )
             }
 
-            guard !(await fileExists(atPath: path, manager: manager)) else {
+            let finalExists = await fileExists(atPath: path, manager: manager)
+            try requireCurrent(manager)
+            guard !finalExists else {
                 throw SMBConnectionError.alreadyExists(path)
             }
             try await manager.moveItem(atPath: tempPath, toPath: path)
+            try requireCurrent(manager)
             if let modified {
                 try? await manager.setAttributes(
                     attributes: [.contentModificationDateKey: modified],
                     ofItemAtPath: path
                 )
+                try requireCurrent(manager)
             }
             Log.info(
                 .smb,
@@ -853,13 +1024,55 @@ public actor SMBClient {
                     + "修改时间=\(modified?.description ?? "保持")"
             )
         } catch {
-            try? await manager.removeItem(atPath: tempPath)
+            await removeTempIfSafe(
+                tempPath,
+                manager: manager,
+                shareAtStart: shareAtStart
+            )
             Log.error(
                 .smb,
                 "创建文件失败 \(Log.shortPath(path)) \(error.localizedDescription) 临时文件已清理"
             )
             if Task.isCancelled { throw CancellationError() }
+            if let connection = error as? SMBConnectionError {
+                throw connection
+            }
             throw error
+        }
+    }
+
+    /// 删除本次操作临时文件：优先在当前 manager 上做；若会话已重连到同一共享，
+    /// 用新 manager 清理；共享已切换则绝不在新共享上触碰路径。
+    private func removeTempIfSafe(
+        _ tempPath: String,
+        manager: SMB2Manager,
+        shareAtStart: String?
+    ) async {
+        if isCurrent(manager) {
+            try? await manager.removeItem(atPath: tempPath)
+            return
+        }
+        if let current = currentManagerIfUsable(),
+           connectedShare == shareAtStart {
+            try? await current.removeItem(atPath: tempPath)
+        }
+    }
+
+    /// 覆盖写入失败时恢复原文件；仅允许在当前 manager 或重连到同一共享的新
+    /// manager 上执行，避免跨共享误写。
+    private func restoreBackupIfSafe(
+        backupPath: String,
+        path: String,
+        manager: SMB2Manager,
+        shareAtStart: String?
+    ) async {
+        if isCurrent(manager) {
+            try? await manager.moveItem(atPath: backupPath, toPath: path)
+            return
+        }
+        if let current = currentManagerIfUsable(),
+           connectedShare == shareAtStart {
+            try? await current.moveItem(atPath: backupPath, toPath: path)
         }
     }
 
@@ -875,11 +1088,16 @@ public actor SMBClient {
     /// 诊断/清理用：删除共享内的单个文件。只应删除调用方明确创建的文件。
     public func removeFile(path: String) async throws {
         try await ensureManager()
-        guard let manager else { throw SMBConnectionError.notConnected }
+        let manager = try currentManagerOrThrow()
         do {
             try await manager.removeItem(atPath: path)
-            Log.info(.smb, "删除文件成功 \(Log.shortPath(path))")
+            if isCurrent(manager) {
+                Log.info(.smb, "删除文件成功 \(Log.shortPath(path))")
+            }
         } catch {
+            guard isCurrent(manager) else {
+                throw SMBConnectionError.staleHandle("删除文件期间会话已重连")
+            }
             // 删除是幂等操作：共享侧文件可能已被上一轮清理或人工删除。
             // libsmb2 把 STATUS_NO_SUCH_FILE 映射成 POSIX ENOENT（Error code 2），
             // 不能把它当成连接失败，否则侧车清理会持续报错并重试。
@@ -921,7 +1139,10 @@ public actor SMBClient {
         data: Data,
         modified: Date?
     ) async throws {
-        guard let manager else { throw SMBConnectionError.notConnected }
+        guard let manager = currentManagerIfUsable() else {
+            throw SMBConnectionError.notConnected
+        }
+        let shareAtStart = connectedShare
         let suffix = UUID().uuidString
         let tempPath = "\(path).icemovie-tmp-\(suffix)"
         let backupPath = "\(path).icemovie-bak-\(suffix)"
@@ -933,8 +1154,10 @@ public actor SMBClient {
                 toPath: tempPath,
                 progress: { _ in true }
             )
+            try requireCurrent(manager)
 
             let attributes = try await manager.attributesOfItem(atPath: tempPath)
+            try requireCurrent(manager)
             let actualSize = (attributes[.fileSizeKey] as? NSNumber)?.int64Value
                 ?? (attributes[.fileSizeKey] as? Int64)
                 ?? Int64(data.count)
@@ -946,11 +1169,13 @@ public actor SMBClient {
 
             try await manager.moveItem(atPath: path, toPath: backupPath)
             originalMoved = true
+            try requireCurrent(manager)
 
             do {
                 try await manager.moveItem(atPath: tempPath, toPath: path)
+                try requireCurrent(manager)
             } catch {
-                if originalMoved {
+                if originalMoved, isCurrent(manager) {
                     try? await manager.moveItem(atPath: backupPath, toPath: path)
                     originalMoved = false
                 }
@@ -959,21 +1184,33 @@ public actor SMBClient {
 
             originalMoved = false
             try? await manager.removeItem(atPath: backupPath)
+            try requireCurrent(manager)
             if let modified {
                 try? await manager.setAttributes(
                     attributes: [.contentModificationDateKey: modified],
                     ofItemAtPath: path
                 )
+                try requireCurrent(manager)
             }
             Log.info(
                 .smb,
                 "覆盖写入成功 \(Log.shortPath(path)) \(data.count)B 修改时间=\(modified?.description ?? "保持")"
             )
         } catch {
-            try? await manager.removeItem(atPath: tempPath)
+            await removeTempIfSafe(
+                tempPath,
+                manager: manager,
+                shareAtStart: shareAtStart
+            )
             if originalMoved {
-                // 恢复失败时保留备份，绝不删除唯一副本。
-                try? await manager.moveItem(atPath: backupPath, toPath: path)
+                // 恢复失败时保留备份，绝不删除唯一副本；会话已切到其他共享时
+                // 不在新共享上执行回滚写入。
+                await restoreBackupIfSafe(
+                    backupPath: backupPath,
+                    path: path,
+                    manager: manager,
+                    shareAtStart: shareAtStart
+                )
             }
             Log.error(.smb, "覆盖写入失败 \(Log.shortPath(path)) \(error.localizedDescription)")
             throw error
@@ -987,7 +1224,9 @@ public actor SMBClient {
         directoryPath: String,
         payload: Data
     ) async throws -> Int64 {
-        guard let manager else { throw SMBConnectionError.notConnected }
+        try await ensureManager()
+        let manager = try currentManagerOrThrow()
+        let shareAtStart = connectedShare
         let prefix = directoryPath.isEmpty ? "" : directoryPath + "/"
         let path = "\(prefix)__icemovie_write_probe_\(UUID().uuidString).png"
         let replacement = Data(repeating: 0x5A, count: max(256, payload.count))
@@ -997,7 +1236,9 @@ public actor SMBClient {
                 toPath: path,
                 progress: { _ in true }
             )
+            try requireCurrent(manager)
             let firstAttributes = try await manager.attributesOfItem(atPath: path)
+            try requireCurrent(manager)
             let firstSize = (firstAttributes[.fileSizeKey] as? NSNumber)?.int64Value
                 ?? Int64(payload.count)
             guard firstSize == Int64(payload.count) else {
@@ -1009,21 +1250,30 @@ public actor SMBClient {
                 data: replacement,
                 modified: Date()
             )
-            let secondAttributes = try await manager.attributesOfItem(atPath: path)
+            try await ensureManager()
+            let verifiedManager = try currentManagerOrThrow()
+            let secondAttributes = try await verifiedManager.attributesOfItem(atPath: path)
+            try requireCurrent(verifiedManager)
             let secondSize = (secondAttributes[.fileSizeKey] as? NSNumber)?.int64Value
                 ?? Int64(replacement.count)
             guard secondSize == Int64(replacement.count) else {
                 throw SMBConnectionError.failed("探针覆盖后大小不一致")
             }
 
-            try await manager.removeItem(atPath: path)
+            try await verifiedManager.removeItem(atPath: path)
             Log.info(
                 .smb,
                 "写入探针成功 \(Log.shortPath(path)) 首次=\(payload.count)B 覆盖=\(replacement.count)B 已删除"
             )
             return Int64(replacement.count)
         } catch {
-            try? await manager.removeItem(atPath: path)
+            if let cleanupManager = currentManagerIfUsable() {
+                if isCurrent(manager) || connectedShare == shareAtStart {
+                    try? await cleanupManager.removeItem(atPath: path)
+                }
+            } else if isCurrent(manager) {
+                try? await manager.removeItem(atPath: path)
+            }
             Log.error(.smb, "写入探针失败 \(error.localizedDescription)")
             throw error
         }
@@ -1037,13 +1287,13 @@ public actor SMBClient {
     public func openByteSource(path: String, priority: SMBReadPriority) async throws -> any ByteSource {
         try await ensureManager()
         do {
-            return try openSource(path: path, priority: priority)
+            return try await openSource(path: path, priority: priority)
         } catch {
             let mapped = (error as? SMBConnectionError) ?? Self.map(error, host: connectedHost ?? "")
             guard mapped.isRecoverable else { throw mapped }
             Log.notice(.smb, "打开文件失败，重连后重试一次 \(Log.shortPath(path))")
             try await reconnectNow()
-            return try openSource(path: path, priority: priority)
+            return try await openSource(path: path, priority: priority)
         }
     }
 
@@ -1056,64 +1306,63 @@ public actor SMBClient {
         return value
     }
 
-    private func openSource(path: String, priority: SMBReadPriority) throws -> any ByteSource {
-        guard let manager, let client = manager.client else {
+    private func openSource(path: String, priority: SMBReadPriority) async throws -> any ByteSource {
+        guard let manager = currentManagerIfUsable(), let client = manager.client else {
             throw SMBConnectionError.notConnected
         }
+        let opened: OpenedHandle
         do {
-            let handle = try SMB2FileHandle(forReadingAtPath: path, on: client)
-            let size = (try? handle.fstat().smb2_size).map(Int64.init)
-            let reopen = SMBHandleProvider(
-                open: { [weak self] in
-                    guard let self else { throw SMBConnectionError.notConnected }
-                    return try await self.reopenHandle(path: path)
-                },
-                isCurrent: { [weak self] box in
-                    guard let self else { return false }
-                    return await self.isCurrentHandle(box.handle)
-                }
-            )
-            Log.info(
-                .smb,
-                "已打开文件 \(Log.shortPath(path)) 大小=\(size ?? -1) 优先级=\(priority.label)"
-            )
-            // 播放默认 1MB 块 + 约 512MB 预读环：小块 seek 后恢复更快，
-            // 大窗口仍靠多条预读填满；只占内存、不扩硬盘缓存。
-            // 可用启动参数 -smbChunkMB / -smbRingMB 做 A/B。
-            let chunkSize: Int
-            let ringCapacity: Int
-            switch priority {
-            case .thumbnail:
-                chunkSize = 256 * 1024
-                ringCapacity = 8
-            case .playback:
-                let chunkMB = max(1, tuningInt("-smbChunkMB", fallback: 1))
-                let ringMB = max(32, tuningInt("-smbRingMB", fallback: 512))
-                chunkSize = chunkMB * 1024 * 1024
-                ringCapacity = max(8, ringMB * 1024 * 1024 / chunkSize)
-            default:
-                chunkSize = 1 << 20
-                ringCapacity = 24
-            }
-            Log.info(
-                .smb,
-                "播放读块 \(chunkSize / 1024)KB × \(ringCapacity) = \(chunkSize * ringCapacity / 1024 / 1024)MB"
-            )
-            return SMBFileByteSource(
-                handle: handle,
-                length: size,
-                reopen: reopen,
-                scheduler: readScheduler,
-                priority: priority,
-                chunkSize: chunkSize,
-                ringCapacity: ringCapacity
-            )
+            opened = try await openReadHandle(path: path, manager: manager, client: client)
         } catch {
             Self.logRaw(error)
-            let mapped = Self.map(error, host: connectedHost ?? "")
+            let mapped = (error as? SMBConnectionError)
+                ?? Self.map(error, host: connectedHost ?? "")
             Log.error(.smb, "打开文件失败 \(Log.shortPath(path)) \(mapped.localizedDescription)")
             throw mapped
         }
+        let handle = opened.box.handle
+        let size = opened.size
+        let reopen = SMBHandleProvider(
+            open: { [weak self] in
+                guard let self else { throw SMBConnectionError.notConnected }
+                return try await self.reopenHandle(path: path)
+            }
+        )
+        Log.info(
+            .smb,
+            "已打开文件 \(Log.shortPath(path)) 大小=\(size ?? -1) 优先级=\(priority.label)"
+        )
+        // 播放默认 1MB 块 + 约 512MB 预读环：小块 seek 后恢复更快，
+        // 大窗口仍靠多条预读填满；只占内存、不扩硬盘缓存。
+        // 可用启动参数 -smbChunkMB / -smbRingMB 做 A/B。
+        let chunkSize: Int
+        let ringCapacity: Int
+        switch priority {
+        case .thumbnail:
+            chunkSize = 256 * 1024
+            ringCapacity = 8
+        case .playback:
+            let chunkMB = max(1, tuningInt("-smbChunkMB", fallback: 1))
+            let ringMB = max(32, tuningInt("-smbRingMB", fallback: 512))
+            chunkSize = chunkMB * 1024 * 1024
+            ringCapacity = max(8, ringMB * 1024 * 1024 / chunkSize)
+        default:
+            chunkSize = 1 << 20
+            ringCapacity = 24
+        }
+        Log.info(
+            .smb,
+            "播放读块 \(chunkSize / 1024)KB × \(ringCapacity) = \(chunkSize * ringCapacity / 1024 / 1024)MB"
+        )
+        return SMBFileByteSource(
+            handle: handle,
+            length: size,
+            reopen: reopen,
+            scheduler: readScheduler,
+            priority: priority,
+            chunkSize: chunkSize,
+            ringCapacity: ringCapacity
+        )
     }
 
     /// 枚举服务器上的共享。部分 Windows 配置不允许普通账号通过 IPC$ 枚举，因此仅作辅助入口。

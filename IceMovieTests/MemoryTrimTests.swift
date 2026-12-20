@@ -1,4 +1,5 @@
 import IceCore
+@testable import IceMovie
 import XCTest
 
 /// 退后台收缩整条链路都靠这个广播；原因必须在 userInfo 里原样往返，
@@ -49,5 +50,55 @@ final class MemoryTrimTests: XCTestCase {
         XCTAssertEqual(spy.pressureCount, 1)
         spy.setMemoryBudgetReduced(false)
         XCTAssertEqual(spy.pressureCount, 1, "恢复预算不应再清一次缓存")
+    }
+}
+final class LifecycleHeartbeatTests: XCTestCase {
+    func testLaunchGapUsesRealElapsedTime() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let previous = now.addingTimeInterval(-7_200)
+        let gap = LifecycleHeartbeat.launchGap(previous: previous, now: now)
+        XCTAssertEqual(gap ?? 0, 7_200, accuracy: 0.01)
+        XCTAssertNil(LifecycleHeartbeat.launchGap(previous: nil, now: now))
+    }
+
+    func testColdStartSnapshotPreservesPreviousAliveAndGapBeforeReset() throws {
+        LifecycleHeartbeat.resetStateForTesting(clearStorage: true)
+        defer { LifecycleHeartbeat.resetStateForTesting(clearStorage: true) }
+        let now = Date()
+        let previous = now.addingTimeInterval(-7_200)
+        UserDefaults.standard.set(previous, forKey: "lifecycle.lastAliveAt")
+
+        LifecycleHeartbeat.noteLaunchAndLog()
+        let summary = LifecycleHeartbeat.lastAliveSummary()
+        let gapString = try XCTUnwrap(summary["lastAliveGapSeconds"])
+        let gap = try XCTUnwrap(Double(gapString))
+        XCTAssertEqual(gap, 7_200, accuracy: 5)
+        XCTAssertNotNil(summary["lastAliveAt"])
+        XCTAssertNotNil(summary["sessionID"])
+        XCTAssertNotNil(summary["bootTime"])
+        XCTAssertNotNil(summary["bootUptimeSeconds"])
+
+        let recordURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("ice-heartbeat-launch.json")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: recordURL.path))
+        let record = try JSONSerialization.jsonObject(with: Data(contentsOf: recordURL)) as? [String: String]
+        XCTAssertNotNil(record?["lastAliveAt"])
+        XCTAssertNotNil(record?["sessionID"])
+        XCTAssertEqual(Double(record?["lastAliveGapSeconds"] ?? "") ?? 0, 7_200, accuracy: 5)
+    }
+
+    func testSceneTransitionsPersistAndDoNotChangeLaunchSnapshot() throws {
+        LifecycleHeartbeat.resetStateForTesting(clearStorage: true)
+        defer { LifecycleHeartbeat.resetStateForTesting(clearStorage: true) }
+        UserDefaults.standard.set(Date().addingTimeInterval(-120), forKey: "lifecycle.lastAliveAt")
+        LifecycleHeartbeat.noteLaunchAndLog()
+        let before = LifecycleHeartbeat.lastAliveSummary()
+        LifecycleHeartbeat.recordSceneTransition(background: true, label: "background")
+        LifecycleHeartbeat.recordSceneTransition(background: false, label: "active")
+        LifecycleHeartbeat.markAliveNow()
+        let after = LifecycleHeartbeat.lastAliveSummary()
+        XCTAssertEqual(before["lastAliveGapSeconds"], after["lastAliveGapSeconds"])
+        XCTAssertEqual(before["lastAliveAt"], after["lastAliveAt"])
+        XCTAssertTrue(after["lastSceneEvent"]?.contains("active") == true)
     }
 }

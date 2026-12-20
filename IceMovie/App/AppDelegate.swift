@@ -1,3 +1,4 @@
+import Darwin
 import IceCore
 import UIKit
 
@@ -8,11 +9,30 @@ import UIKit
 final class AppDelegate: NSObject, UIApplicationDelegate {
     private var memoryTrimObservers: [NSObjectProtocol] = []
 
+    /// 进程级 `SIGPIPE` 防护。
+    ///
+    /// libsmb2 直接创建 POSIX socket 并用 `writev` 写入；对端关闭或重置连接后继续写会
+    /// 触发 `SIGPIPE`，默认处置是直接终止进程且 CrashReporter 不生成普通 `.ips`。
+    /// 长后台回来时旧 SMB socket 几乎必然已失效，这里忽略信号让 `writev` 返回 `EPIPE`，
+    /// 由 SMB 错误路径触发重连。socket 层同时设置了 `SO_NOSIGPIPE`（见 AMSMB2 patch 0005）。
+    static func installSignalSafety() {
+        signal(SIGPIPE, SIG_IGN)
+    }
+
     func application(
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
+        Self.installSignalSafety()
         ThumbnailPrewarmBackground.register()
+        let arguments = ProcessInfo.processInfo.arguments
+        if arguments.contains("-debugLog") || arguments.contains("-logDebug") {
+            Log.minimumLevel = .debug
+            Log.enableFileLogging()
+        }
+        LifecycleHeartbeat.setInitialAppBackgroundState(
+            UIApplication.shared.applicationState == .background
+        )
         // 冷启动先算「距上次存活」的间隔：被系统在后台回收的退出没有任何
         // 崩溃日志，这个间隔是区分「回前台时崩溃」与「后台被回收」的唯一证据。
         LifecycleHeartbeat.noteLaunchAndLog()

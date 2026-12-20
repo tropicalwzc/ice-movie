@@ -186,6 +186,49 @@ final class SMBReadSchedulerTests: XCTestCase {
         }
         XCTAssertEqual(next, Data([2]), "取消旧 owner 后队列应立即继续")
     }
+
+    func testShutdownCancelsPendingAndRejectsLateSubmit() async {
+        let scheduler = SMBReadScheduler(label: "test-shutdown")
+        let gate = DispatchSemaphore(value: 0)
+        let started = expectation(description: "worker started")
+        let blocker = Task {
+            _ = try? await scheduler.submit(priority: .playback) {
+                started.fulfill()
+                gate.wait()
+                return Data([1])
+            }
+        }
+        await fulfillment(of: [started], timeout: 1)
+        let pending = Task {
+            try await scheduler.submit(priority: .thumbnail) { Data([2]) }
+        }
+        while scheduler.pendingCount < 1 {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        scheduler.shutdown()
+        do {
+            _ = try await pending.value
+            XCTFail("关闭后排队请求应被取消")
+        } catch let error as SMBReadError {
+            XCTAssertEqual(error, .cancelled)
+        } catch {
+            XCTFail("错误类型不对：\(error)")
+        }
+        do {
+            _ = try await scheduler.submit(priority: .playback) { Data([3]) }
+            XCTFail("关闭后不得再接受新提交")
+        } catch let error as SMBReadError {
+            XCTAssertEqual(error, .disconnected)
+        } catch {
+            XCTFail("错误类型不对：\(error)")
+        }
+        gate.signal()
+        _ = await blocker.value
+        // 可重复关闭，不崩溃也不重复 resume。
+        scheduler.shutdown()
+    }
+
+
 }
 
 private final class OrderBox: @unchecked Sendable {

@@ -146,6 +146,9 @@ public final class PlaybackEngine: @unchecked Sendable {
     private let videoStreamIndex: Int?
     private let lock = NSLock()
     private let condition = NSCondition()
+    /// 仅保护 stopped 这一布尔量的叶子锁；持有它时绝不获取其他锁，
+    /// 因此可在 lock 或 condition 临界区内安全读取，不会形成锁序反转。
+    private let stoppedLock = NSLock()
     private var videoPipeline: VideoPacketPipeline?
     private var audioTimeBase = AVRational(num: 0, den: 1)
     private var videoTimeBase = AVRational(num: 0, den: 1)
@@ -217,6 +220,14 @@ public final class PlaybackEngine: @unchecked Sendable {
     private var inBackground = false
     /// 画中画刚开启时系统拉起需要一点时间：退后台先宽限再决定是否降级视频管线。
     private var pendingBackgroundSuspend: DispatchWorkItem?
+    /// 回前台/画中画恢复请求的 seek 只有在成功后才解除视频挂起。
+    private var videoResumePending = false
+    private var videoResumeAttempt = 0
+    private var videoResumeRetryTask: DispatchWorkItem?
+    private var readerClosed = false
+    /// 音频领先量达到硬水位后暂停读包，回落到恢复水位再继续，避免音频槽被后续
+    /// 顺序帧穿透后出现永久缺帧（跳过帧后再也补不回来）。
+    private var audioAheadCapEngaged = false
 
     public init(reader: MediaReader) throws {
         let clock = MasterClock()
@@ -278,6 +289,16 @@ public final class PlaybackEngine: @unchecked Sendable {
             videoPipeline = pipeline
         }
         installAudioObservers()
+        PlaybackAudioSessionController.begin()
+        // 后台自动连播/画中画新建引擎：必须立即继承后台状态，不解码不可见的视频帧。
+        if PlaybackAppState.isInBackground {
+            lock.withLock {
+                inBackground = true
+                videoSuspendedForBackground = true
+                videoResumePending = false
+            }
+            _ = resetVideoPipelineAndRenderer(target: 0, reason: "后台新建播放")
+        }
     }
 
     deinit {
@@ -290,6 +311,7 @@ public final class PlaybackEngine: @unchecked Sendable {
 
     public func play() {
         guard !isStopped else { return }
+        reconcileBackgroundStateOnPlay()
         reader.endOpenPhase()
         decideStartupMode()
         startPumpIfNeeded()
@@ -313,7 +335,7 @@ public final class PlaybackEngine: @unchecked Sendable {
     private func tryStartPlayback() {
         condition.lock()
         let wantsPlaySnapshot = wantsPlay
-        let stoppedSnapshot = stopped
+        let stoppedSnapshot = isStopped
         let endedSnapshot = ended
         condition.unlock()
         guard wantsPlaySnapshot, !clock.isPlaying, !stoppedSnapshot else { return }
@@ -443,9 +465,16 @@ public final class PlaybackEngine: @unchecked Sendable {
     }
 
     private var isStopped: Bool {
-        condition.lock()
-        defer { condition.unlock() }
-        return stopped
+        stoppedLock.withLock { stopped }
+    }
+
+    /// 原子标记停止；仅第一个调用方返回 true，其余 stop() 走幂等清理路径。
+    private func markStoppedIfNeeded() -> Bool {
+        stoppedLock.withLock {
+            if stopped { return false }
+            stopped = true
+            return true
+        }
     }
 
     private var currentWantsPlay: Bool {
@@ -527,28 +556,66 @@ public final class PlaybackEngine: @unchecked Sendable {
     }
 
     public func stop() {
-        let pendingSuspend = lock.withLock { () -> DispatchWorkItem? in
-            let item = pendingBackgroundSuspend
+        let pendingTasks = lock.withLock {
+            () -> (background: DispatchWorkItem?, resume: DispatchWorkItem?, observers: [NSObjectProtocol]) in
+            let background = pendingBackgroundSuspend
             pendingBackgroundSuspend = nil
-            return item
+            let resume = videoResumeRetryTask
+            videoResumeRetryTask = nil
+            videoResumePending = false
+            videoResumeAttempt = 0
+            let observers = audioObservers
+            audioObservers.removeAll()
+            return (background, resume, observers)
         }
-        pendingSuspend?.cancel()
+        pendingTasks.background?.cancel()
+        pendingTasks.resume?.cancel()
+
+        guard markStoppedIfNeeded() else {
+            for observer in pendingTasks.observers {
+                NotificationCenter.default.removeObserver(observer)
+            }
+            return
+        }
         condition.lock()
-        stopped = true
         wantsPlay = false
         pendingSubtitleCollector = nil
         condition.broadcast()
         condition.unlock()
+
         resetBufferStallState()
         stopSyncTimer()
         finishAllSeekWaiters()
         // 先中止底层在途读取，再汇合泵线程；否则 SMB 慢读会把 stop() 卡到超时。
         reader.cancelPendingReads()
-        waitForPumpExit()
+        let pumpExit = waitForPumpExit(timeout: 2.0)
+        if pumpExit == .timedOut {
+            Log.error(.render, "stop 等待泵线程退出超时，改由泵线程退出时释放解封装上下文")
+        }
+        lock.withLock { audioAheadCapEngaged = false }
         videoPipeline?.stop()
-        output?.pause()
-        output?.reset()
+        let finalGeneration = videoPipeline?.currentGeneration ?? 0
+        videoRenderer?.reset(to: clock.currentTime, generation: finalGeneration)
+        // AVAudioSession / AVAudioEngine 停止可能等待路由或内部锁上百毫秒；
+        // PlaybackEngine.stop 多数由主线程关闭播放触发，音频清理放到后台，
+        // 不在主线程等待可能正被 enqueue 持有的 operationLock。
+        // 必须等引擎真正停止后再停用音频会话，保持与旧同步路径相同的顺序。
+        if let output {
+            Task.detached(priority: .utility) {
+                output.stop()
+                PlaybackAudioSessionController.end()
+            }
+        } else {
+            PlaybackAudioSessionController.end()
+        }
         clock.pause()
+        switch pumpExit {
+        case .noPump, .exited:
+            closeReaderIfNeeded()
+        case .selfPump, .timedOut:
+            // 泵线程自己退出路径由 pumpLoop defer 关闭；超时则等它返回后关闭。
+            break
+        }
         lock.withLock {
             subtitleStreamIndex = nil
             subtitleDecoder = nil
@@ -557,21 +624,141 @@ public final class PlaybackEngine: @unchecked Sendable {
             inBackground = false
             pictureInPictureActive = false
             pictureInPictureArmed = false
+            videoSuspendedForBackground = false
         }
-        for observer in audioObservers {
+        for observer in pendingTasks.observers {
             NotificationCenter.default.removeObserver(observer)
         }
-        audioObservers.removeAll()
         resumeAfterInterruption = false
         Log.info(.render, "停止 位置=\(fmt(clock.currentTime))s")
     }
 
-    /// stop() 返回时必须保证 FFmpeg 上下文不再被播放泵访问。
-    /// 若 stop() 由泵线程自身触发则不能汇合自己，由外层调用方延迟释放 reader。
-    private func waitForPumpExit() {
+    /// 幂等关闭 reader：只允许在泵线程已退出（或由泵线程自己退出时）调用。
+    private func closeReaderIfNeeded() {
+        let shouldClose = lock.withLock { () -> Bool in
+            guard !readerClosed else { return false }
+            readerClosed = true
+            return true
+        }
+        if shouldClose {
+            reader.close()
+        }
+    }
+
+    private enum PumpExitStatus {
+        case noPump
+        case exited
+        case selfPump
+        case timedOut
+    }
+
+    /// 有界等待泵线程退出；区分「本来就没有泵」「已退出」「当前就是泵线程」
+    /// 和「超时」，避免在泵线程自己的栈上提前关闭正在使用的 reader。
+    private func waitForPumpExit(timeout: TimeInterval) -> PumpExitStatus {
         let thread = lock.withLock { pumpThread }
-        guard let thread, thread !== Thread.current else { return }
-        pumpExit.wait()
+        guard let thread else { return .noPump }
+        if thread === Thread.current { return .selfPump }
+        return pumpExit.wait(timeout: .now() + timeout) == .success ? .exited : .timedOut
+    }
+
+    /// 视频管线 flush 与显示层代次必须同步更新，禁止只 flush 不重置显示层。
+    @discardableResult
+    private func resetVideoPipelineAndRenderer(target: Double?, reason: String) -> Int {
+        videoPipeline?.flush()
+        let generation = videoPipeline?.currentGeneration ?? 0
+        let position = target ?? clock.currentTime
+        videoRenderer?.reset(to: position, generation: generation)
+        Log.debug(
+            .render,
+            "视频管线重建 原因=\(reason) generation=\(generation) 位置=\(fmt(position))s"
+        )
+        return generation
+    }
+
+    private func cancelVideoResumeRetryLocked() {
+        videoResumeRetryTask?.cancel()
+        videoResumeRetryTask = nil
+    }
+
+    private func reconcileBackgroundStateOnPlay() {
+        guard PlaybackAppState.isInBackground else { return }
+        var newlySuspended = false
+        lock.withLock {
+            inBackground = true
+            if !videoSuspendedForBackground, !pictureInPictureActive {
+                videoSuspendedForBackground = true
+                videoResumePending = false
+                cancelVideoResumeRetryLocked()
+                pendingBackgroundSuspend?.cancel()
+                pendingBackgroundSuspend = nil
+                newlySuspended = true
+            }
+        }
+        if newlySuspended {
+            _ = resetVideoPipelineAndRenderer(target: clock.currentTime, reason: "后台播放")
+            broadcastPumpCondition()
+        }
+    }
+
+    /// seek 成功后才解除后台视频挂起；失败保持挂起并由退避任务重试。
+    private func markVideoResumeSucceededIfNeeded() {
+        let resumed: Bool = lock.withLock {
+            let shouldClear: Bool
+            if videoResumePending {
+                shouldClear = true
+            } else if !inBackground, videoSuspendedForBackground, !pictureInPictureActive {
+                shouldClear = true
+            } else {
+                shouldClear = false
+            }
+            guard shouldClear else { return false }
+            videoResumePending = false
+            videoResumeAttempt = 0
+            cancelVideoResumeRetryLocked()
+            let wasSuspended = videoSuspendedForBackground
+            videoSuspendedForBackground = false
+            return wasSuspended
+        }
+        if resumed {
+            broadcastPumpCondition()
+            Log.notice(.render, "回前台 seek 成功：恢复视频包接收 位置=\(fmt(clock.currentTime))s")
+        }
+    }
+
+    private func scheduleVideoResumeRetry() {
+        var delayed: (item: DispatchWorkItem, delay: Double, attempt: Int)?
+        lock.withLock {
+            guard !isStopped, videoResumePending, videoSuspendedForBackground else { return }
+            videoResumeAttempt += 1
+            cancelVideoResumeRetryLocked()
+            let attempt = videoResumeAttempt
+            let delay = min(8.0, 0.5 * pow(2.0, Double(attempt - 1)))
+            let item = DispatchWorkItem { [weak self] in
+                self?.retryVideoResume()
+            }
+            videoResumeRetryTask = item
+            delayed = (item, delay, attempt)
+        }
+        guard let delayed else { return }
+        if delayed.attempt == 1 || delayed.attempt % 5 == 0 {
+            Log.notice(
+                .render,
+                "视频恢复 seek 失败，退避重试 attempt=\(delayed.attempt) 间隔=\(String(format: "%.1f", delayed.delay))s"
+            )
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(
+            deadline: .now() + delayed.delay,
+            execute: delayed.item
+        )
+    }
+
+    private func retryVideoResume() {
+        let shouldRetry = lock.withLock { () -> Bool in
+            videoResumeRetryTask = nil
+            return !isStopped && videoResumePending && videoSuspendedForBackground
+        }
+        guard shouldRetry else { return }
+        _ = seek(to: clock.currentTime)
     }
 
     // MARK: - 音频中断
@@ -638,6 +825,7 @@ public final class PlaybackEngine: @unchecked Sendable {
         var cancel: DispatchWorkItem?
         var suspendNow = false
         lock.withLock {
+            guard !isStopped else { return }
             pictureInPictureArmed = armed
             if armed {
                 cancel = pendingBackgroundSuspend
@@ -646,12 +834,14 @@ public final class PlaybackEngine: @unchecked Sendable {
                 pendingBackgroundSuspend?.cancel()
                 pendingBackgroundSuspend = nil
                 videoSuspendedForBackground = true
+                videoResumePending = false
+                cancelVideoResumeRetryLocked()
                 suspendNow = true
             }
         }
         cancel?.cancel()
         guard suspendNow else { return }
-        videoPipeline?.flush()
+        _ = resetVideoPipelineAndRenderer(target: clock.currentTime, reason: "画中画关闭")
         broadcastPumpCondition()
         Log.notice(
             .render,
@@ -670,29 +860,33 @@ public final class PlaybackEngine: @unchecked Sendable {
         var resumeVideo = false
         var suspendVideo = false
         lock.withLock {
+            guard !isStopped else { return }
             pictureInPictureActive = active
             if active {
                 cancel = pendingBackgroundSuspend
                 pendingBackgroundSuspend = nil
-                if inBackground, videoSuspendedForBackground {
-                    videoSuspendedForBackground = false
+                if inBackground, videoSuspendedForBackground || videoResumePending {
+                    videoResumePending = true
+                    videoResumeAttempt = 0
+                    cancelVideoResumeRetryLocked()
                     resumeVideo = true
                 }
-            } else if inBackground, !videoSuspendedForBackground {
+            } else if inBackground, !videoSuspendedForBackground || videoResumePending {
                 pendingBackgroundSuspend?.cancel()
                 pendingBackgroundSuspend = nil
                 videoSuspendedForBackground = true
+                videoResumePending = false
+                cancelVideoResumeRetryLocked()
                 suspendVideo = true
             }
         }
         cancel?.cancel()
         if resumeVideo {
-            videoPipeline?.flush()
-            broadcastPumpCondition()
-            Log.notice(.render, "画中画开始：恢复后台视频管线 位置=\(fmt(clock.currentTime))s")
+            // 只有 seek 成功后才真正解除挂起，期间视频包仍被丢弃，音频供给受上限约束。
+            Log.notice(.render, "画中画开始：请求恢复后台视频管线 位置=\(fmt(clock.currentTime))s")
             _ = seek(to: clock.currentTime)
         } else if suspendVideo {
-            videoPipeline?.flush()
+            _ = resetVideoPipelineAndRenderer(target: clock.currentTime, reason: "画中画结束")
             broadcastPumpCondition()
             Log.notice(
                 .render,
@@ -724,6 +918,8 @@ public final class PlaybackEngine: @unchecked Sendable {
         let action: Action = lock.withLock {
             inBackground = true
             if videoSuspendedForBackground {
+                videoResumePending = false
+                cancelVideoResumeRetryLocked()
                 return .alreadySuspended
             }
             if pictureInPictureActive {
@@ -735,9 +931,13 @@ public final class PlaybackEngine: @unchecked Sendable {
                 }
                 pendingBackgroundSuspend?.cancel()
                 pendingBackgroundSuspend = item
+                videoResumePending = false
+                cancelVideoResumeRetryLocked()
                 return .deferSuspend(item)
             }
             videoSuspendedForBackground = true
+            videoResumePending = false
+            cancelVideoResumeRetryLocked()
             return .suspendNow
         }
 
@@ -746,7 +946,7 @@ public final class PlaybackEngine: @unchecked Sendable {
 
         switch action {
         case .suspendNow:
-            videoPipeline?.flush()
+            _ = resetVideoPipelineAndRenderer(target: clock.currentTime, reason: "退后台")
             broadcastPumpCondition()
             Log.notice(
                 .render,
@@ -783,13 +983,16 @@ public final class PlaybackEngine: @unchecked Sendable {
         var suspended = false
         lock.withLock {
             pendingBackgroundSuspend = nil
+            guard !isStopped else { return }
             if inBackground, !pictureInPictureActive, !videoSuspendedForBackground {
                 videoSuspendedForBackground = true
+                videoResumePending = false
+                cancelVideoResumeRetryLocked()
                 suspended = true
             }
         }
         guard suspended else { return }
-        videoPipeline?.flush()
+        _ = resetVideoPipelineAndRenderer(target: clock.currentTime, reason: "退后台宽限结束")
         broadcastPumpCondition()
         Log.notice(
             .render,
@@ -802,24 +1005,35 @@ public final class PlaybackEngine: @unchecked Sendable {
     /// 让显示层从关键帧重新开始，不自己造新的重建逻辑。
     private func handleWillEnterForeground() {
         var cancel: DispatchWorkItem?
-        let wasSuspended = lock.withLock { () -> Bool in
+        let shouldResume = lock.withLock { () -> Bool in
             inBackground = false
             cancel = pendingBackgroundSuspend
             pendingBackgroundSuspend = nil
-            let previous = videoSuspendedForBackground
-            videoSuspendedForBackground = false
-            return previous
+            guard videoRenderer != nil, videoSuspendedForBackground, !isStopped else {
+                return false
+            }
+            // 保持 videoSuspendedForBackground 直到恢复 seek 成功。
+            videoResumePending = true
+            videoResumeAttempt = 0
+            cancelVideoResumeRetryLocked()
+            return true
         }
         cancel?.cancel()
         reader.setMemoryBudgetReduced(false)
-        guard wasSuspended, videoRenderer != nil else { return }
+        guard shouldResume else { return }
         condition.lock()
         let endedNow = ended
         condition.unlock()
         // 已播完时不做原位 seek：否则会把 ended 重新置回 false，尾部被再播一遍。
-        guard !endedNow else { return }
-        Log.notice(.render, "回前台：恢复视频管线 位置=\(fmt(clock.currentTime))s")
-        seek(to: clock.currentTime)
+        if endedNow {
+            lock.withLock {
+                videoResumePending = false
+                cancelVideoResumeRetryLocked()
+            }
+            return
+        }
+        Log.notice(.render, "回前台：请求恢复视频管线 位置=\(fmt(clock.currentTime))s")
+        _ = seek(to: clock.currentTime)
     }
 
     private func handleAudioInterruption(_ notification: Notification) {
@@ -865,7 +1079,7 @@ public final class PlaybackEngine: @unchecked Sendable {
         // MediaReader/AVFormatContext 只能在播放泵线程访问；这里只登记请求，
         // 真正的 decoder 创建放到 pumpLoop 中执行。
         condition.lock()
-        guard !stopped else {
+        guard !isStopped else {
             condition.unlock()
             return
         }
@@ -973,7 +1187,7 @@ public final class PlaybackEngine: @unchecked Sendable {
     /// 播放中供给不足：音频缓冲低于阈值时暂停主时钟，避免声音恢复后落后于画面。
     public var isBuffering: Bool {
         condition.lock()
-        let stoppedSnapshot = stopped
+        let stoppedSnapshot = isStopped
         condition.unlock()
         guard !stoppedSnapshot else { return false }
         if lock.withLock({ stalledForBuffering }) { return true }
@@ -995,7 +1209,7 @@ public final class PlaybackEngine: @unchecked Sendable {
     /// 新排入的音频会整体落后于画面。
     private func updateBufferingState() {
         condition.lock()
-        let stoppedSnapshot = stopped
+        let stoppedSnapshot = isStopped
         let endedSnapshot = ended
         let wantsPlaySnapshot = wantsPlay
         condition.unlock()
@@ -1118,7 +1332,9 @@ public final class PlaybackEngine: @unchecked Sendable {
     private func startPumpIfNeeded() {
         // play()/seek() 可能来自 UI、锁屏控制或画中画回调，统一用 lock 保护只启动一条泵线程。
         lock.lock()
-        guard pumpThread == nil, !pumpExitEntered else {
+        // play()/seek() 可能在通过入口 isStopped 检查后与 stop() 并发：
+        // stop 已置 stopped 时绝不再启动一条会读取已关闭 reader 的泵线程。
+        guard !isStopped, pumpThread == nil, !pumpExitEntered else {
             lock.unlock()
             return
         }
@@ -1143,6 +1359,15 @@ public final class PlaybackEngine: @unchecked Sendable {
 
     private func pumpLoop() {
         defer {
+            let stoppedNow = isStopped
+            let shouldCloseReader = lock.withLock { () -> Bool in
+                guard stoppedNow, !readerClosed else { return false }
+                readerClosed = true
+                return true
+            }
+            if shouldCloseReader {
+                reader.close()
+            }
             lock.withLock { pumpThread = nil }
             pumpExit.leave()
         }
@@ -1157,7 +1382,7 @@ public final class PlaybackEngine: @unchecked Sendable {
 
         while true {
             condition.lock()
-            while !stopped, pendingSeek == nil {
+            while !isStopped, pendingSeek == nil {
                 // 字幕采集请求只需在泵线程创建 decoder，不需要有可读数据。
                 if pendingSubtitleCollector != nil {
                     break
@@ -1178,7 +1403,7 @@ public final class PlaybackEngine: @unchecked Sendable {
                 }
                 condition.wait()
             }
-            if stopped {
+            if isStopped {
                 condition.unlock()
                 break
             }
@@ -1267,7 +1492,31 @@ public final class PlaybackEngine: @unchecked Sendable {
         }
     }
 
+    private static let audioAheadHardStop = AudioOutput.maxBufferedAheadSeconds - 0.5
+    private static let audioAheadHardResume = AudioOutput.maxBufferedAheadSeconds - 1.0
+
+    /// 音频硬上限优先级高于视频补水位：达到 14.5s 就停止读包，回落到 14.0s 才继续。
+    /// AudioOutput 保留 15s 为最后一道保护，正常泵不会触发丢弃造成顺序缺帧。
+    private func audioHardCapShouldPause(audioAhead: Double?) -> Bool {
+        guard let audioAhead else { return false }
+        if audioAhead >= Self.audioAheadHardStop {
+            lock.withLock { audioAheadCapEngaged = true }
+            return true
+        }
+        return lock.withLock {
+            guard audioAheadCapEngaged else { return false }
+            if audioAhead <= Self.audioAheadHardResume {
+                audioAheadCapEngaged = false
+                return false
+            }
+            return true
+        }
+    }
+
     private func isAheadEnough() -> Bool {
+        if audioHardCapShouldPause(audioAhead: output?.bufferedAhead) {
+            return true
+        }
         // 退后台只供音频：视频水位不参与限速，否则泵会为了追一个永远到不了的
         // 视频水位把整个文件读进来。
         if lock.withLock({ videoSuspendedForBackground }) {
@@ -1521,18 +1770,23 @@ public final class PlaybackEngine: @unchecked Sendable {
         guard reader.seek(to: target) else {
             Log.error(.demux, "seek 被拒绝 id=\(id) 目标=\(fmt(target))s")
             finishSeek(id: id, success: false)
+            let shouldRetryResume = lock.withLock {
+                videoResumePending && videoSuspendedForBackground && !isStopped
+            }
+            if shouldRetryResume {
+                scheduleVideoResumeRetry()
+            }
             return
         }
         resetBufferStallState()
-        videoPipeline?.flush()
-        let videoGeneration = videoPipeline?.currentGeneration ?? 0
+        lock.withLock { audioAheadCapEngaged = false }
+        _ = resetVideoPipelineAndRenderer(target: target, reason: "seek")
         lock.withLock { subtitleDecoder }?.reset()
         decoder?.reset(to: target)
         output?.reset()
         // output.reset() 清掉旧音频锚点后再移动主时钟，最后重置显示层，
         // 保证 tick 不会看到“新时间基 + 旧时钟”的组合。
         clock.seek(to: target)
-        videoRenderer?.reset(to: target, generation: videoGeneration)
         // 只有主时钟本来就在播放时才立刻恢复音频；起播缓冲阶段时钟是暂停的，
         // 先 play 会让音频独自跑出十几秒，随后主时钟再追音频造成音画不同步。
         if currentWantsPlay, clock.isPlaying { output?.play() }
@@ -1578,6 +1832,7 @@ public final class PlaybackEngine: @unchecked Sendable {
             .render,
             "seek 执行 id=\(id) 位置=\(fmt(target))s 松手到执行=\(max(0, queued))ms"
         )
+        markVideoResumeSucceededIfNeeded()
         let observer = lock.withLock { seekObserver }
         finishSeek(id: id, success: true)
         observer?(target)

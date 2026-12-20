@@ -299,16 +299,123 @@ final class SharedThumbnailCacheTests: XCTestCase {
         let finalIndex = await provider.indexData
         XCTAssertNil(finalIndex, "removeAll 之后旧 flush 不得把索引写回")
     }
+
+    func testDeactivateWaitsForInFlightFlushAndRejectsLaterStores() async throws {
+        let provider = GatedSidecarProvider()
+        let cache = SharedThumbnailCache(provider: provider)
+        let date = Date(timeIntervalSince1970: 100)
+        await cache.store(
+            thumbnailData: Data([1]),
+            width: 10,
+            height: 10,
+            path: "A.jpg",
+            size: 1,
+            modified: date
+        )
+        let flush = Task { await cache.flush() }
+        await provider.waitForFirstIndexWrite()
+
+        let deactivate = Task { await cache.deactivateAndFlush() }
+        // 等待 deactivate 进入 acceptingStores=false，再验证旧共享的新写入被拒绝且不会提前返回。
+        for _ in 0..<200 {
+            if !(await cache.isWritable) { break }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        let earlyWritable = await cache.isWritable
+        XCTAssertFalse(earlyWritable, "停用开始后必须立即拒绝新写入")
+        await cache.store(
+            thumbnailData: Data([2]),
+            width: 10,
+            height: 10,
+            path: "B.jpg",
+            size: 2,
+            modified: date
+        )
+
+        await provider.releaseFirstIndexWrite()
+        await flush.value
+        await deactivate.value
+
+        let rawData = await provider.indexData
+        let data = try XCTUnwrap(rawData)
+        let index = try JSONDecoder().decode(SharedThumbnailIndex.self, from: data)
+        XCTAssertEqual(Set(index.entries.keys), ["A.jpg"], "最终索引只应包含停用前已开始的写入")
+
+        await cache.store(
+            thumbnailData: Data([3]),
+            width: 10,
+            height: 10,
+            path: "C.jpg",
+            size: 3,
+            modified: date
+        )
+        let thumbCount = await provider.thumbnailCount
+        XCTAssertEqual(thumbCount, 1, "停用后不得再写入任何缩略图")
+        let hit = await cache.thumbnail(path: "A.jpg", size: 1, modified: date)
+        XCTAssertNil(hit, "停用后旧侧车不应再命中")
+    }
+
+    func testDeactivateFinalFlushRetriesTransientIndexFailure() async throws {
+        let provider = FakeSidecarProvider()
+        let cache = SharedThumbnailCache(provider: provider)
+        let date = Date(timeIntervalSince1970: 100)
+
+        await cache.store(
+            thumbnailData: Data([5]),
+            width: 10,
+            height: 10,
+            path: "A.jpg",
+            size: 1,
+            modified: date
+        )
+        await provider.failOnceForIndexWrite()
+        await cache.deactivateAndFlush()
+
+        let attempts = await provider.indexWriteAttempts
+        XCTAssertEqual(attempts, 2, "停用前的最终 flush 仍应重试一次瞬时索引写入失败")
+        let rawData = await provider.indexData
+        let data = try XCTUnwrap(rawData)
+        let index = try JSONDecoder().decode(SharedThumbnailIndex.self, from: data)
+        XCTAssertEqual(Set(index.entries.keys), ["A.jpg"])
+    }
+
+    func testThumbnailStoreRetriesOnceThenSucceeds() async {
+        let provider = FakeSidecarProvider()
+        let cache = SharedThumbnailCache(provider: provider)
+        let date = Date(timeIntervalSince1970: 100)
+        await provider.failOnceForThumbnailWrite()
+        await cache.store(
+            thumbnailData: Data([7]),
+            width: 10,
+            height: 10,
+            path: "A.jpg",
+            size: 1,
+            modified: date
+        )
+        let attempts = await provider.storeThumbnailAttempts
+        XCTAssertEqual(attempts, 2, "侧车写入失败只允许一次受限重试")
+        let hit = await cache.thumbnail(path: "A.jpg", size: 1, modified: date)
+        XCTAssertEqual(hit, Data([7]))
+        let writable = await cache.isWritable
+        XCTAssertTrue(writable)
+    }
 }
 
 private actor FakeSidecarProvider: ThumbnailSidecarProviding {
     private(set) var indexData: Data?
     private(set) var indexWriteCount = 0
+    private(set) var indexWriteAttempts = 0
     private(set) var thumbnailCount = 0
     private var thumbs: [String: Data] = [:]
     private var writable = true
+    private var thumbnailWrites = 0
+    private var failNextThumbnailWrite = false
+    private var failNextIndexWrite = false
 
     func setWritable(_ writable: Bool) { self.writable = writable }
+    func failOnceForThumbnailWrite() { failNextThumbnailWrite = true }
+    func failOnceForIndexWrite() { failNextIndexWrite = true }
+    var storeThumbnailAttempts: Int { thumbnailWrites }
     func setIndexData(_ data: Data?) { indexData = data }
 
     func prepare() async throws {}
@@ -316,7 +423,12 @@ private actor FakeSidecarProvider: ThumbnailSidecarProviding {
     func loadIndex() async throws -> Data? { indexData }
 
     func storeIndex(_ data: Data) async throws {
+        indexWriteAttempts += 1
         guard writable else { throw FakeError.readOnly }
+        if failNextIndexWrite {
+            failNextIndexWrite = false
+            throw FakeError.readOnly
+        }
         indexData = data
         indexWriteCount += 1
     }
@@ -326,7 +438,12 @@ private actor FakeSidecarProvider: ThumbnailSidecarProviding {
     }
 
     func storeThumbnail(_ data: Data, relativePath: String) async throws {
+        thumbnailWrites += 1
         guard writable else { throw FakeError.readOnly }
+        if failNextThumbnailWrite {
+            failNextThumbnailWrite = false
+            throw FakeError.readOnly
+        }
         thumbs[relativePath] = data
         thumbnailCount = thumbs.count
     }
@@ -350,6 +467,7 @@ private enum FakeError: Error {
 /// 首次 storeIndex 会阻塞，用于复现 flush 等待 SMB 写盘期间的并发 store/removeAll。
 private actor GatedSidecarProvider: ThumbnailSidecarProviding {
     private(set) var indexData: Data?
+    private(set) var thumbnailCount = 0
     private var thumbs: [String: Data] = [:]
     private var firstWriteStarted = false
     private var firstWriteWaiter: CheckedContinuation<Void, Never>?
@@ -385,14 +503,17 @@ private actor GatedSidecarProvider: ThumbnailSidecarProviding {
 
     func storeThumbnail(_ data: Data, relativePath: String) async throws {
         thumbs[relativePath] = data
+        thumbnailCount = thumbs.count
     }
 
     func removeThumbnail(relativePath: String) async throws {
         thumbs[relativePath] = nil
+        thumbnailCount = thumbs.count
     }
 
     func removeAll() async throws {
         indexData = nil
         thumbs.removeAll()
+        thumbnailCount = 0
     }
 }

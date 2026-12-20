@@ -101,6 +101,41 @@ final class LibraryStorePrewarmTests: XCTestCase {
         XCTAssertEqual(Set(secondIndex.entries.keys), ["B.jpg"], "新共享不能继承旧共享索引")
     }
 
+    @MainActor
+    func testDisconnectClearsCallbacksAndAllowsStoreRelease() async throws {
+        let sidecarRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LibraryStoreDisconnect-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: sidecarRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: sidecarRoot) }
+
+        let source = PrewarmStubSource(
+            entries: [entry("A.jpg", size: 10)],
+            imageURL: try fixtureURL(),
+            sidecarProvider: LocalThumbnailSidecar(rootURL: sidecarRoot)
+        )
+        weak var weakStore: LibraryStore?
+        var store: LibraryStore? = try LibraryStore(
+            source: source,
+            initialPath: "",
+            cacheCapacityBytes: 4 * 1024 * 1024
+        )
+        weakStore = store
+        // 模拟 LibraryView 把捕获了 store 的回调挂在 store 上形成的强引用环。
+        store?.onPlaybackRequested = { _ in _ = store?.currentPath }
+        store?.onShareChanged = { _ = store?.currentPath }
+        store?.onPathChanged = { _ in _ = store?.currentPath }
+        XCTAssertNotNil(weakStore)
+
+        store?.prepareForDisconnect()
+        await store?.finishDisconnect()
+        store?.onPlaybackRequested = nil
+        XCTAssertNil(store?.onPathChanged)
+        XCTAssertNil(store?.onShareChanged)
+        XCTAssertNil(store?.thumbnailSidecarCache)
+        store = nil
+        XCTAssertNil(weakStore, "断开连接解除回调环并关闭侧车后 store 必须可释放")
+    }
+
     private func decodeIndex(_ url: URL) throws -> SharedThumbnailIndex {
         try JSONDecoder().decode(SharedThumbnailIndex.self, from: Data(contentsOf: url))
     }

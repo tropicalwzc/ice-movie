@@ -246,6 +246,11 @@ public actor ThumbnailService {
     private var failedKeys: Set<String> = []
     private var inFlight: [String: InFlight] = [:]
     private var activeCount = 0
+    private struct SlotWaiter {
+        let id: UInt64
+        let continuation: CheckedContinuation<Bool, Never>
+    }
+    private var nextWaiterID: UInt64 = 0
 
     private final class InFlight {
         let task: Task<Outcome?, Never>
@@ -258,7 +263,7 @@ public actor ThumbnailService {
             self.wantsLocalCache = wantsLocalCache
         }
     }
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var waiters: [SlotWaiter] = []
 
     public init(store: ThumbnailStore, maxWidth: Int = 512, maxConcurrent: Int = 3) {
         self.store = store
@@ -391,7 +396,7 @@ public actor ThumbnailService {
         }
 
         let task: Task<Outcome?, Never> = Task.detached(priority: .utility) { [maxWidth, maxConcurrent, contentKind, sidecar, positionFraction] () -> Outcome? in
-            await self.acquireSlot(maxConcurrent: maxConcurrent)
+            guard await self.acquireSlot(maxConcurrent: maxConcurrent) else { return nil }
             defer { Task { await self.releaseSlot() } }
             if Task.isCancelled { return nil }
 
@@ -412,12 +417,16 @@ public actor ThumbnailService {
             do {
                 switch contentKind {
                 case .video:
-                    let image = try DemuxProbe.thumbnail(
-                        source: source,
-                        label: path,
-                        maxWidth: maxWidth,
-                        positionFraction: positionFraction
-                    )
+                    let image = try await withTaskCancellationHandler {
+                        try DemuxProbe.thumbnail(
+                            source: source,
+                            label: path,
+                            maxWidth: maxWidth,
+                            positionFraction: positionFraction
+                        )
+                    } onCancel: {
+                        (source as? ReadCancelling)?.cancelReads()
+                    }
                     await source.close()
                     let jpeg = ImageDecoder.encodeJPEG(image.data)
                     if let sidecar, let jpeg {
@@ -453,12 +462,16 @@ public actor ThumbnailService {
                         await source.close()
                     } else {
                         do {
-                            image = try await ImageDecoder.thumbnail(
-                                source: source,
-                                maxPixelSize: maxWidth,
-                                label: path,
-                                includeJPEG: sidecar != nil
-                            )
+                            image = try await withTaskCancellationHandler {
+                                try await ImageDecoder.thumbnail(
+                                    source: source,
+                                    maxPixelSize: maxWidth,
+                                    label: path,
+                                    includeJPEG: sidecar != nil
+                                )
+                            } onCancel: {
+                                (source as? ReadCancelling)?.cancelReads()
+                            }
                             await source.close()
                         } catch {
                             await source.close()
@@ -470,13 +483,17 @@ public actor ThumbnailService {
                             )
                             let retrySource = try await provider.openThumbnailByteSource(path: path)
                             do {
-                                let data = try await ImageDataReader.readAll(
-                                    source: retrySource,
-                                    // 缩略图回退不需要把超大原图整个读进内存；
-                                    // 32MB 已覆盖常见 48MP JPEG/HEIC，超过则回退失败而不是冒 jetsam 风险。
-                                    maxBytes: 32 * 1024 * 1024,
-                                    label: path
-                                )
+                                let data = try await withTaskCancellationHandler {
+                                    try await ImageDataReader.readAll(
+                                        source: retrySource,
+                                        // 缩略图回退不需要把超大原图整个读进内存；
+                                        // 32MB 已覆盖常见 48MP JPEG/HEIC，超过则回退失败而不是冒 jetsam 风险。
+                                        maxBytes: 32 * 1024 * 1024,
+                                        label: path
+                                    )
+                                } onCancel: {
+                                    (retrySource as? ReadCancelling)?.cancelReads()
+                                }
                                 await retrySource.close()
                                 image = try ImageDecoder.thumbnail(
                                     data: data,
@@ -513,8 +530,16 @@ public actor ThumbnailService {
                     )
 
                 case .livePhoto:
-                    let package = try await LivePhotoPackage.parse(source: source, label: path)
-                    let still = try await package.stillImageData(source: source, label: path)
+                    let package = try await withTaskCancellationHandler {
+                        try await LivePhotoPackage.parse(source: source, label: path)
+                    } onCancel: {
+                        (source as? ReadCancelling)?.cancelReads()
+                    }
+                    let still = try await withTaskCancellationHandler {
+                        try await package.stillImageData(source: source, label: path)
+                    } onCancel: {
+                        (source as? ReadCancelling)?.cancelReads()
+                    }
                     let image = try ImageDecoder.thumbnail(
                         data: still,
                         maxPixelSize: maxWidth,
@@ -604,20 +629,37 @@ public actor ThumbnailService {
         failedKeys.insert(key)
     }
 
-    private func acquireSlot(maxConcurrent: Int) async {
+    private func acquireSlot(maxConcurrent: Int) async -> Bool {
+        if Task.isCancelled { return false }
         if activeCount < maxConcurrent {
             activeCount += 1
-            return
+            return true
         }
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            waiters.append(continuation)
+        nextWaiterID &+= 1
+        let id = nextWaiterID
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                if Task.isCancelled {
+                    continuation.resume(returning: false)
+                } else {
+                    waiters.append(SlotWaiter(id: id, continuation: continuation))
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id: id) }
         }
-        // 许可由 releaseSlot 直接转交，这里不再自增，避免和新进入的请求叠加超限。
+    }
+
+    private func cancelWaiter(id: UInt64) {
+        guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
+        let waiter = waiters.remove(at: index)
+        waiter.continuation.resume(returning: false)
     }
 
     private func releaseSlot() {
         if !waiters.isEmpty {
-            waiters.removeFirst().resume()
+            let waiter = waiters.removeFirst()
+            waiter.continuation.resume(returning: true)
             return
         }
         activeCount = max(0, activeCount - 1)

@@ -8,6 +8,7 @@ public enum MediaReaderError: LocalizedError, Sendable {    case openFailed(Int3
     case noVideoStream
     case seekFailed(Int32)
     case readFailed(Int32)
+    case subtitleTooLarge(Int)
 
     public var errorDescription: String? {
         switch self {
@@ -17,6 +18,8 @@ public enum MediaReaderError: LocalizedError, Sendable {    case openFailed(Int3
         case .noVideoStream: "该文件没有视频轨"
         case .seekFailed(let code): "跳转失败（\(code)）"
         case .readFailed(let code): "读取失败（\(code)）"
+        case .subtitleTooLarge(let bytes):
+            "内封字幕过大（\(bytes / (1024 * 1024))MB），已超过上限"
         }
     }
 }
@@ -283,9 +286,13 @@ public final class MediaReader: @unchecked Sendable {
     }
 
     public func close() {
-        guard format != nil else { return }
-        avformat_close_input(&format)
-        format = nil
+        if format != nil {
+            avformat_close_input(&format)
+            format = nil
+        }
+        // 释放 AVIO 上下文与字节源强引用（含 SMB 句柄/预读环），
+        // 不能等 MediaReader deinit 才回收。
+        bridge?.shutdown()
     }
 
     // MARK: - 轨道
@@ -453,6 +460,8 @@ public final class MediaReader: @unchecked Sendable {
         defer { av_packet_free(&packet) }
         guard let packet else { throw MediaReaderError.readFailed(-1) }
 
+        let maxOutputBytes = 32 * 1024 * 1024
+        var outputBytes = Self.subtitleHeader(context).utf8.count
         var dialogues: [String] = []
         var subtitleCount = 0
         let isASS = codecName == "ass" || codecName == "ssa"
@@ -461,12 +470,17 @@ public final class MediaReader: @unchecked Sendable {
 
         var reading = true
         while reading {
+            if Task.isCancelled { throw CancellationError() }
             switch read(into: packet) {
             case .packet:
                 break
-            case .endOfFile, .failed:
+            case .endOfFile:
                 reading = false
                 continue
+            case .failed(let code):
+                if Task.isCancelled { throw CancellationError() }
+                av_packet_unref(packet)
+                throw MediaReaderError.readFailed(code)
             }
             guard packet.pointee.stream_index == streamIndex else {
                 av_packet_unref(packet)
@@ -510,19 +524,25 @@ public final class MediaReader: @unchecked Sendable {
                     if text.hasPrefix("Dialogue:") {
                         // 已经是完整 ASS 行，保留它自带的时间轴与样式字段。
                         dialogues.append(text)
+                        outputBytes += text.utf8.count
                     } else if (isASS || hasDialogFields),
                               let event = Self.parseASSEvent(text) {
                         // Matroska 的 ASS 包是 ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text，
                         // 没有 Dialogue: 前缀；用统一解析器拆出字段，避免样式和时间互相错位。
-                        dialogues.append(
-                            "Dialogue: \(event.layer),\(Self.assTime(start)),\(Self.assTime(end)),"
-                                + "\(event.style),\(event.name),\(event.marginLeft),\(event.marginRight),"
-                                + "\(event.marginVertical),\(event.effect),\(event.text)"
-                        )
+                        let line = "Dialogue: \(event.layer),\(Self.assTime(start)),\(Self.assTime(end)),"
+                            + "\(event.style),\(event.name),\(event.marginLeft),\(event.marginRight),"
+                            + "\(event.marginVertical),\(event.effect),\(event.text)"
+                        dialogues.append(line)
+                        outputBytes += line.utf8.count
                     } else {
-                        dialogues.append(
-                            "Dialogue: 0,\(Self.assTime(start)),\(Self.assTime(end)),Default,,0,0,0,,\(text)"
-                        )
+                        let line = "Dialogue: 0,\(Self.assTime(start)),\(Self.assTime(end)),Default,,0,0,0,,\(text)"
+                        dialogues.append(line)
+                        outputBytes += line.utf8.count
+                    }
+                    if outputBytes > maxOutputBytes {
+                        avsubtitle_free(&subtitle)
+                        av_packet_unref(packet)
+                        throw MediaReaderError.subtitleTooLarge(outputBytes)
                     }
                 }
                 subtitleCount += 1

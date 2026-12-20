@@ -33,7 +33,7 @@ struct PlayerScreen: View {
     let onNextEpisode: (() -> Void)?
     let onPreviousEpisode: (() -> Void)?
 
-    @State private var pip: PictureInPictureCoordinator
+    @State private var pip: PictureInPictureCoordinator?
     @State private var commandToken: UUID?
     @AppStorage(PlaybackPreferences.pictureInPictureEnabledKey) private var pipEnabled = false
 
@@ -87,10 +87,55 @@ struct PlayerScreen: View {
         self.onRestartFromBeginning = onRestartFromBeginning
         self.onNextEpisode = onNextEpisode
         self.onPreviousEpisode = onPreviousEpisode
-        _pip = State(initialValue: PictureInPictureCoordinator(engine: engine))
     }
 
     var body: some View {
+        Group {
+            if let pip {
+                surface(pip: pip)
+            } else {
+                Color.black
+                    .ignoresSafeArea()
+                    .onAppear {
+                        ensureCoordinator()
+                    }
+            }
+        }
+        .onAppear {
+            ensureCoordinator()
+            UIApplication.shared.isIdleTimerDisabled = true
+            pip?.setEnabled(pipEnabled)
+            Log.info(.app, "播放页出现")
+            commandToken = PlayerCommands.shared.attach(
+                engine: engine,
+                toggleFullscreen: onToggleFullscreen
+            )
+        }
+        .onChange(of: pipEnabled) { _, enabled in
+            pip?.setEnabled(enabled)
+        }
+        .onDisappear {
+            UIApplication.shared.isIdleTimerDisabled = false
+            Log.info(.app, "播放页消失")
+            // 拆掉画中画控制器与显示层引用：协调器挂在 @State 上可能活得更久，
+            // 而 ContentSource 会强持有显示层（连带 VideoToolbox 解码会话），
+            // 不拆的话每切一个文件就多压一个解码会话在进程里。
+            pip?.teardown()
+            if let commandToken {
+                PlayerCommands.shared.detach(token: commandToken)
+            }
+            commandToken = nil
+        }
+    }
+
+    private func ensureCoordinator() {
+        guard pip == nil else { return }
+        let coordinator = PictureInPictureCoordinator(engine: engine)
+        coordinator.setEnabled(pipEnabled)
+        pip = coordinator
+    }
+
+    private func surface(pip: PictureInPictureCoordinator) -> some View {
         PlayerSurface(
             engine: engine,
             renderer: renderer,
@@ -123,30 +168,6 @@ struct PlayerScreen: View {
         .persistentSystemOverlays(isFullscreen ? .hidden : .automatic)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("player.surface")
-        .onAppear {
-            UIApplication.shared.isIdleTimerDisabled = true
-            pip.setEnabled(pipEnabled)
-            Log.info(.app, "播放页出现")
-            commandToken = PlayerCommands.shared.attach(
-                engine: engine,
-                toggleFullscreen: onToggleFullscreen
-            )
-        }
-        .onChange(of: pipEnabled) { _, enabled in
-            pip.setEnabled(enabled)
-        }
-        .onDisappear {
-            UIApplication.shared.isIdleTimerDisabled = false
-            Log.info(.app, "播放页消失")
-            // 拆掉画中画控制器与显示层引用：协调器挂在 @State 上可能活得更久，
-            // 而 ContentSource 会强持有显示层（连带 VideoToolbox 解码会话），
-            // 不拆的话每切一个文件就多压一个解码会话在进程里。
-            pip.teardown()
-            if let commandToken {
-                PlayerCommands.shared.detach(token: commandToken)
-            }
-            commandToken = nil
-        }
     }
 }
 

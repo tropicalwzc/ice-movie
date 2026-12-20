@@ -29,3 +29,35 @@ public struct SMBReconnectPolicy: Sendable, Equatable {
         return delays[attempt - 1]
     }
 }
+
+/// SMBClient 重连状态机的纯逻辑判定，供实现与单元测试共用，
+/// 保证「单飞重连、epoch 过期结果丢弃、失败态不误判为可用」三件事可回归。
+enum SMBReconnectPolicyEvaluator: Sendable {
+    /// 已有健康会话或已有在途重连时不再启动第二条重连。
+    static func shouldStartReconnect(
+        expectedEpoch: Int,
+        currentEpoch: Int,
+        hasActiveReconnect: Bool,
+        hasHealthySession: Bool
+    ) -> Bool {
+        expectedEpoch == currentEpoch && !hasActiveReconnect && !hasHealthySession
+    }
+
+    /// 重连结果只有在会话 epoch 未变且当前没有健康会话时才允许安装。
+    static func shouldInstallReconnectedManager(
+        isCurrentSession: Bool,
+        hasHealthySession: Bool
+    ) -> Bool {
+        isCurrentSession && !hasHealthySession
+    }
+
+    /// 失败状态即使还拿着旧 manager 引用也不能视为可用。
+    static func isSessionUsable(
+        state: SMBSessionState,
+        hasManager: Bool,
+        clientConnected: Bool
+    ) -> Bool {
+        guard case .connected = state else { return false }
+        return hasManager && clientConnected
+    }
+}

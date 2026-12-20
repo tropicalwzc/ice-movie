@@ -99,4 +99,37 @@ final class PlaybackReadPolicyTests: XCTestCase {
         XCTAssertFalse(PlaybackEngine.isReadAheadEnough(audioAhead: nil, videoAhead: 14.9))
         XCTAssertTrue(PlaybackEngine.isReadAheadEnough(audioAhead: nil, videoAhead: 15.1))
     }
+
+    func testAudioSessionActivityCountsLastPlaybackAndLivePhoto() {
+        // 只验证纯计数状态机：不触发真实 AVAudioSession.setActive，
+        // 避免单测宿主 App 的音频会话被激活/停用而产生副作用。
+        var counter = PlaybackAudioSessionActivityCounter()
+        XCTAssertEqual(counter.activeCount, 0)
+        let first = counter.begin()
+        XCTAssertEqual(first.count, 1)
+        XCTAssertTrue(first.activated)
+        let second = counter.begin()
+        XCTAssertEqual(second.count, 2)
+        XCTAssertFalse(second.activated)
+        XCTAssertEqual(counter.activeCount, 2)
+        let firstEnd = counter.end()
+        XCTAssertEqual(firstEnd.count, 1)
+        XCTAssertFalse(firstEnd.deactivated)
+        let lastEnd = counter.end()
+        XCTAssertEqual(lastEnd.count, 0)
+        XCTAssertTrue(lastEnd.deactivated)
+        XCTAssertEqual(counter.activeCount, 0)
+        let extraEnd = counter.end()
+        XCTAssertEqual(extraEnd.count, 0)
+        XCTAssertTrue(extraEnd.deactivated)
+        XCTAssertEqual(counter.activeCount, 0)
+        _ = counter.begin()
+        XCTAssertTrue(counter.reset())
+        XCTAssertEqual(counter.activeCount, 0)
+        XCTAssertFalse(counter.reset())
+    }
+
+    func testAudioOutputBufferedAheadHardLimit() {
+        XCTAssertEqual(AudioOutput.maxBufferedAheadSeconds, 15.0)
+    }
 }

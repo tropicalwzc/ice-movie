@@ -19,6 +19,11 @@ enum ThumbnailPrewarmBackground {
         self.store = store
     }
 
+    static func detach(_ store: LibraryStore) {
+        guard self.store === store else { return }
+        self.store = nil
+    }
+
     nonisolated static func register() {
         BGTaskScheduler.shared.register(
             forTaskWithIdentifier: identifier,
@@ -57,20 +62,30 @@ enum ThumbnailPrewarmBackground {
 
     private static func handle(_ task: BGProcessingTask) async {
         let expired = ExpirationFlag()
-        task.expirationHandler = { @Sendable in
-            // 过期回调同样来自后台队列；只置标志，回主线程再暂停控制器。
-            expired.mark()
-            Task { @MainActor in
-                store?.pauseThumbnailPrewarm()
+        let session: BackgroundPrewarmSession
+        let controller: ThumbnailPrewarmController
+        do {
+            guard let initialStore = Self.store,
+                  let activeController = initialStore.prewarmController,
+                  activeController.isActive else {
+                task.expirationHandler = nil
+                task.setTaskCompleted(success: true)
+                return
             }
+            controller = activeController
+            session = BackgroundPrewarmSession(store: initialStore, expired: expired)
+            task.expirationHandler = { @Sendable in
+                // 过期回调只操作本次任务绑定的 store 引用，不读取全局静态 store，
+                // 晚到回调绝不会暂停已经新建的会话。
+                expired.mark()
+                Task { @MainActor in
+                    session.expire()
+                }
+            }
+            initialStore.resumeThumbnailPrewarm()
         }
-
-        guard let store, let controller = store.prewarmController, controller.isActive else {
-            task.setTaskCompleted(success: true)
-            return
-        }
-
-        store.resumeThumbnailPrewarm()
+        // do 块结束后局部 initialStore 强引用已释放，睡眠期间只由 session 弱持有 store；
+        // 断开连接后旧 store 可以立即释放，不再被后台任务钉住。
         Log.info(
             .thumbnail,
             "后台预热开始 进度=\(controller.completed)/\(controller.total) "
@@ -78,44 +93,103 @@ enum ThumbnailPrewarmBackground {
         )
         var ticks = 0
         var hitCeiling = false
-        while controller.isActive, !expired.isMarked, !Task.isCancelled {
+        while !expired.isMarked, !Task.isCancelled {
+            // 每一轮重新弱取 store，避免跨 sleep 强持有已断开的旧会话。
+            var shouldStop = false
+            var active = false
+            if let store = session.store {
+                if let current = store.prewarmController, current.isActive {
+                    active = true
+                    if MemoryFootprint.currentMB >= Self.memoryCeilingMB {
+                        hitCeiling = true
+                        shouldStop = true
+                        Log.notice(
+                            .thumbnail,
+                            "后台预热达到内存上限，提前收尾 "
+                                + "内存=\(String(format: "%.0f", MemoryFootprint.currentMB))MB "
+                                + "上限=\(Int(Self.memoryCeilingMB))MB"
+                        )
+                    }
+                } else {
+                    shouldStop = true
+                }
+            } else {
+                shouldStop = true
+            }
+            if shouldStop || !active { break }
             try? await Task.sleep(for: .seconds(1))
             ticks += 1
-            let footprint = MemoryFootprint.currentMB
-            if footprint >= Self.memoryCeilingMB {
-                hitCeiling = true
-                Log.notice(
-                    .thumbnail,
-                    "后台预热达到内存上限，提前收尾 "
-                        + "内存=\(String(format: "%.0f", footprint))MB "
-                        + "上限=\(Int(Self.memoryCeilingMB))MB"
-                )
-                break
-            }
-            if ticks % 10 == 0 {
+            if expired.isMarked || Task.isCancelled { break }
+            if ticks % 10 == 0, let store = session.store,
+               let current = store.prewarmController {
                 Log.info(
                     .thumbnail,
-                    "后台预热采样 进度=\(controller.completed)/\(controller.total) "
-                        + "内存=\(String(format: "%.0f", footprint))MB "
+                    "后台预热采样 进度=\(current.completed)/\(current.total) "
+                        + "内存=\(String(format: "%.0f", MemoryFootprint.currentMB))MB "
                         + "峰值=\(String(format: "%.0f", MemoryFootprint.peakMB))MB"
                 )
             }
         }
-        if controller.isActive {
-            store.pauseThumbnailPrewarm()
+
+        // 清理过期回调，避免任务完成后再触发旧闭包；结束前在时限内刷出侧车。
+        task.expirationHandler = nil
+        let expiring = expired.isMarked
+        if let store = session.store {
+            if expiring {
+                store.cancelThumbnailPrewarm()
+            } else if store.prewarmController?.isActive == true {
+                store.pauseThumbnailPrewarm()
+            }
+            await store.flushThumbnailPrewarmBounded(timeout: 2.0)
+            controllerInactiveLog(store: store, expired: expiring, hitCeiling: hitCeiling)
         }
+        session.complete()
+        task.setTaskCompleted(success: !expiring)
+        if !expiring, !hitCeiling {
+            // 仍然活跃且在内存上限内，继续排下一次。
+            if let store = session.store, store.prewarmController?.isActive == true {
+                schedule()
+            }
+        }
+    }
+
+    private static func controllerInactiveLog(
+        store: LibraryStore,
+        expired: Bool,
+        hitCeiling: Bool
+    ) {
+        let controller = store.prewarmController
         Log.info(
             .thumbnail,
-            "后台预热结束 进度=\(controller.completed)/\(controller.total) "
+            "后台预热结束 进度=\(controller?.completed ?? 0)/\(controller?.total ?? 0) "
                 + "内存=\(String(format: "%.0f", MemoryFootprint.currentMB))MB "
                 + "峰值=\(String(format: "%.0f", MemoryFootprint.peakMB))MB "
-                + "过期=\(expired.isMarked) 触顶=\(hitCeiling)"
+                + "过期=\(expired) 触顶=\(hitCeiling)"
         )
-        task.setTaskCompleted(success: true)
-        // 触顶说明本轮预算已经不够，继续排下一次只会再被系统回收一次。
-        if controller.isActive, !hitCeiling {
-            schedule()
-        }
+    }
+}
+
+/// 一次 BGTask 的会话状态：只弱持有启动时对应的 LibraryStore，
+/// 过期回调与晚到回调都不能访问全局静态 store。
+@MainActor
+private final class BackgroundPrewarmSession {
+    weak var store: LibraryStore?
+    private let expired: ExpirationFlag
+    private var completed = false
+
+    init(store: LibraryStore, expired: ExpirationFlag) {
+        self.store = store
+        self.expired = expired
+    }
+
+    func expire() {
+        guard !completed else { return }
+        expired.mark()
+        store?.cancelThumbnailPrewarm()
+    }
+
+    func complete() {
+        completed = true
     }
 }
 

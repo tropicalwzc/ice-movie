@@ -27,6 +27,10 @@ public final class VideoRenderer: @unchecked Sendable {
         public var pendingDispatchBytes = 0
         /// 因主线程背压达到上限而丢弃的样本数。
         public var pendingDropped = 0
+        /// 主线程投递进入背压等待的次数（正常播放应为 0）。
+        public var pendingWaits = 0
+        /// 主线程待消费样本数峰值（用于验证上限留有余量）。
+        public var pendingMax = 0
         /// 回放缓存因"连续段超出窗口"整段重建的次数。频繁重建意味着
         /// 关键帧间隔大于缓存窗口，旋转/重建会退化为一次刷新 seek。
         public var recentRestarts = 0
@@ -46,7 +50,8 @@ public final class VideoRenderer: @unchecked Sendable {
 
     private weak var layer: AVSampleBufferDisplayLayer?
     private let clock: MasterClock
-    private let lock = NSLock()
+    /// NSCondition 用作 lock，同时给主队列背压提供等待/唤醒。
+    private let lock = NSCondition()
     private var timebase: CMTimebase?
     /// 最近排入的帧。SwiftUI 旋转/重建 VideoSurface 或显示层恢复时，
     /// 新层需要立刻有内容，否则会黑屏到下一次播放泵送帧。
@@ -59,8 +64,10 @@ public final class VideoRenderer: @unchecked Sendable {
     private let recentLimit = 120
     private let recentByteLimit = 32 * 1024 * 1024
     /// 主队列待消费样本的有界上限：主线程阻塞/重建时防止无界投递与内存增长。
-    private let pendingDispatchLimit = 24
-    private let pendingDispatchByteLimit = 48 * 1024 * 1024
+    /// 正常播放会被播放泵限制在约 15 秒领先量内（60fps 约 900 帧），上限必须
+    /// 高于该正常突发量，否则会在起播/seek 预滚时误触发背压导致视频队列溢出。
+    private let pendingDispatchLimit = 2048
+    private let pendingDispatchByteLimit = 192 * 1024 * 1024
     /// 缓存是否在等关键帧重新开始。与 `needsKeyframe` 不同：它只影响
     /// “要不要往 recent 里放”，不会拦下已绑定显示层的正常送帧。
     private var recentAwaitingKeyframe = true
@@ -390,71 +397,90 @@ public final class VideoRenderer: @unchecked Sendable {
         let sampleBytes = CMSampleBufferGetTotalSampleSize(sample)
         var dispatchGeneration = 0
         var sampleBox: SampleBox?
-        let unbound: Bool = lock.withLock {
-            guard Self.shouldAcceptPlaybackSample(
-                sampleGeneration: generation,
-                currentGeneration: playbackGeneration
-            ) else { return true }
-            if needsKeyframe, !isKeyframe {
-                return true
-            }
-            enqueueSequence &+= 1
-            let box = SampleBox(
-                buffer: sample,
-                presentationTime: presentation.isValid ? presentation.seconds : 0,
-                isKeyframe: isKeyframe,
-                sequence: enqueueSequence,
-                playbackGeneration: generation,
-                bytes: sampleBytes
-            )
-            sampleBox = box
-            if isKeyframe {
-                needsKeyframe = false
-                // 新的关键帧是唯一可接受的缓存起点。
-                clearRecentLocked()
-                recentAwaitingKeyframe = false
-            }
-            if !recentAwaitingKeyframe {
-                // 只缓存「从关键帧开始的连续段」：上面的 gate 已把等待期内的
-                // 非关键帧挡在外面，因此这里 append 的帧不会在段中留缺口。
-                recent.append(box)
-                recentBytes += box.bytes
-                if recent.count > recentLimit || recentBytes > recentByteLimit {
-                    // 连续段已超出窗口。不能删中间帧缩容——删掉关键帧后的
-                    // 第 1 帧会让段内出现越来越大的缺口，回放到显示层必然
-                    // 因参考帧缺失解码失败。整段作废，等下一个关键帧重建；
-                    // 期间旋转/重建由 bind 的连续性校验改走 refreshOrRetry。
-                    clearRecentLocked()
-                    recentAwaitingKeyframe = true
-                    stats.recentRestarts += 1
-                }
-            }
-            dispatchGeneration = bindingGeneration
-            if layer != nil {
-                if stats.pendingDispatch >= pendingDispatchLimit
-                    || stats.pendingDispatchBytes + box.bytes > pendingDispatchByteLimit {
-                    // 主线程消费已经落后：丢弃新样本并使已排队的旧分发失效，
-                    // 等下一个关键帧重新建立连续段，避免主队列积压无界增长。
-                    stats.pendingDropped += 1
-                    bindingGeneration &+= 1
-                    needsKeyframe = true
-                    recentAwaitingKeyframe = true
-                    clearRecentLocked()
-                    stats.lastEnqueuedTime = 0
-                    sampleBox = nil
+
+        while true {
+            var waitForCapacity = false
+            let unbound: Bool = lock.withLock {
+                guard Self.shouldAcceptPlaybackSample(
+                    sampleGeneration: generation,
+                    currentGeneration: playbackGeneration
+                ) else { return true }
+                if needsKeyframe, !isKeyframe {
                     return true
                 }
-                stats.pendingDispatch += 1
-                stats.pendingDispatchBytes += box.bytes
-                stats.lastEnqueuedTime = max(stats.lastEnqueuedTime, box.presentationTime)
+                if layer != nil {
+                    let overCount = stats.pendingDispatch >= pendingDispatchLimit
+                    let overBytes = stats.pendingDispatchBytes > 0
+                        && stats.pendingDispatchBytes + sampleBytes > pendingDispatchByteLimit
+                    if overCount || overBytes {
+                        // 主线程消费长时间落后于正常 15 秒领先量：施加背压等待，
+                        // 不丢帧并重置到下一个关键帧。
+                        stats.pendingWaits += 1
+                        waitForCapacity = true
+                        return false
+                    }
+                }
+                enqueueSequence &+= 1
+                let box = SampleBox(
+                    buffer: sample,
+                    presentationTime: presentation.isValid ? presentation.seconds : 0,
+                    isKeyframe: isKeyframe,
+                    sequence: enqueueSequence,
+                    playbackGeneration: generation,
+                    bytes: sampleBytes
+                )
+                sampleBox = box
+                if isKeyframe {
+                    needsKeyframe = false
+                    // 新的关键帧是唯一可接受的缓存起点。
+                    clearRecentLocked()
+                    recentAwaitingKeyframe = false
+                }
+                if !recentAwaitingKeyframe {
+                    // 只缓存「从关键帧开始的连续段」：上面的 gate 已把等待期内的
+                    // 非关键帧挡在外面，因此这里 append 的帧不会在段中留缺口。
+                    recent.append(box)
+                    recentBytes += box.bytes
+                    if recent.count > recentLimit || recentBytes > recentByteLimit {
+                        // 连续段已超出窗口。不能删中间帧缩容——删掉关键帧后的
+                        // 第 1 帧会让段内出现越来越大的缺口，回放到显示层必然
+                        // 因参考帧缺失解码失败。整段作废，等下一个关键帧重建；
+                        // 期间旋转/重建由 bind 的连续性校验改走 refreshOrRetry。
+                        clearRecentLocked()
+                        recentAwaitingKeyframe = true
+                        stats.recentRestarts += 1
+                    }
+                }
+                dispatchGeneration = bindingGeneration
+                if layer != nil {
+                    stats.pendingDispatch += 1
+                    stats.pendingDispatchBytes += box.bytes
+                    stats.pendingMax = max(stats.pendingMax, stats.pendingDispatch)
+                    stats.lastEnqueuedTime = max(stats.lastEnqueuedTime, box.presentationTime)
+                }
+                return layer == nil
             }
-            return layer == nil
-        }
-        guard !unbound, let box = sampleBox else { return }
-        DispatchQueue.main.async { [weak self] in
-            MainActor.assumeIsolated {
-                self?.consume(box, generation: dispatchGeneration)
+            if waitForCapacity {
+                // 仅在视频包 worker 线程调用；短暂等待主线程 consume 释放槽位。
+                // 用带超时的 wait 定期重查 layer/generation，seek/关闭后能尽快丢弃旧样本。
+                lock.lock()
+                if layer != nil,
+                   stats.pendingDispatch >= pendingDispatchLimit
+                    || (stats.pendingDispatchBytes > 0
+                        && stats.pendingDispatchBytes + sampleBytes > pendingDispatchByteLimit) {
+                    _ = lock.wait(until: Date().addingTimeInterval(0.05))
+                }
+                lock.unlock()
+                continue
             }
+            guard !unbound, let box = sampleBox else { return }
+            let boxGeneration = dispatchGeneration
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.consume(box, generation: boxGeneration)
+                }
+            }
+            return
         }
     }
 
@@ -463,6 +489,8 @@ public final class VideoRenderer: @unchecked Sendable {
         lock.lock()
         stats.pendingDispatch = max(0, stats.pendingDispatch - 1)
         stats.pendingDispatchBytes = max(0, stats.pendingDispatchBytes - box.bytes)
+        // 释放了一个主队列投递槽位，唤醒因背压等待的视频包 worker。
+        lock.broadcast()
         // 绑定重建后，本次分发对应的帧已由 bind() 从 recent 回放；
         // 代次不匹配说明是绑定前的旧分发，直接丢弃，避免同一帧
         // 第二次进入新显示层。
